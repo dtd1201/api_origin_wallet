@@ -237,6 +237,9 @@ class NiumCustomerOnboardingService implements OnboardingProvider
     ): UserProviderAccount {
         OwnerFirst::outside();
         $customerHashId = $verifiedCustomerHashId ?: $providerAccount->external_customer_id;
+        // Compare under the owner/account lock before applying the response. Request
+        // completion order is not provider event order, and Submit may run in flight.
+        $kycSnapshot = NiumProviderAccountStateService::kycMetadataSnapshot($providerAccount->fresh());
         $response = $this->niumService->get(
             path: $this->niumService->path(
                 (string) config('services.nium.customer_get_endpoint'),
@@ -255,6 +258,7 @@ class NiumCustomerOnboardingService implements OnboardingProvider
             $data,
             'nium_v5_customer_get_response',
             requestId: $requestId,
+            expectedKycMetadata: $kycSnapshot,
         );
     }
 

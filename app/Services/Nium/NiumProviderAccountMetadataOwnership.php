@@ -46,6 +46,11 @@ final class NiumProviderAccountMetadataOwnership
     private function localProjection(array $metadata): array
     {
         return array_filter([
+            // A durable local intent fence survives the bounded attempt projection.
+            // It is not a provider state or permission to switch KYC methods.
+            'nium_independent_manual_kyc_reference' => $this->safeString(
+                $metadata['nium_independent_manual_kyc_reference'] ?? null, 128,
+            ),
             'nium_submit_kyc_attempts' => $this->attempts($metadata['nium_submit_kyc_attempts'] ?? null),
             'nium_sandbox_simulation_submit_kyc_attempt' => $this->simulationAttempt(
                 $metadata['nium_sandbox_simulation_submit_kyc_attempt'] ?? null,

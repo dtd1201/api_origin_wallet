@@ -53,6 +53,7 @@ class KycSubmissionController extends Controller
             'kyc_profile' => $user->kycProfile,
             'kyc_submission' => $user->kycProfile,
             'biometric_kyc' => $currentBiometricKyc->forUser($user),
+            'applicant_kyc' => app(\App\Services\Nium\NiumHkApprovedKycWorkflow::class)->statusFor($user),
         ]);
     }
 
@@ -212,6 +213,12 @@ class KycSubmissionController extends Controller
         BusinessRegistryVerificationService $businessRegistryVerificationService,
         NiumRegionResolver $regionResolver,
     ): JsonResponse {
+        $request->validate([
+            'applicant_kyc_method' => ['prohibited'],
+            'approved_applicant_kyc_method' => ['prohibited'],
+            'metadata.approved_applicant_kyc_method' => ['prohibited'],
+            'metadata.applicant_kyc_method' => ['prohibited'],
+        ]);
         $this->validateNiumRegionInput($request, $regionResolver);
         $validated = $request->validate($this->rules($request, $user, $regionResolver));
         $this->validatePassportNamePairs($validated);

@@ -12,6 +12,7 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 use Throwable;
 
@@ -93,6 +94,10 @@ final class NiumHkSubmitKycService
             ->where('external_customer_id', (string) data_get($event->payload, 'customerHashId'))->firstOrFail();
         $results = [];
         foreach ((array) data_get($account->metadata, 'nium_entity_kyc_states', []) as $state) {
+            if (($state['entity_type'] ?? null) === 'applicant'
+                && app(NiumHkApprovedKycMethod::class)->forUser((int) $account->user_id, (int) $account->provider_id) === 'manual_kyc') {
+                continue; // Applicant intent does not prevent stakeholder submission.
+            }
             if (($state['kyc_status'] ?? null) !== 'kyc_required'
                 || ! in_array($state['entity_type'] ?? null, ['applicant', 'individual_stakeholder'], true)
                 || ! filled($state['external_id']) || ! filled($state['provider_reference_id'])) {
@@ -110,29 +115,117 @@ final class NiumHkSubmitKycService
         return $results;
     }
 
-    public function reconcileEntityWebhook(WebhookEvent $event): void
+    /** Validate entity ownership before any notification-derived KYC mutation. */
+    public function assertEntityWebhookIdentity(UserProviderAccount $account, array $payload): void
     {
-        $payload = (array) $event->payload;
-        $account = UserProviderAccount::query()->where('provider_id', $event->provider_id)
-            ->where('external_customer_id', (string) ($payload['customerHashId'] ?? $event->external_resource_id))->first();
-        if ($account === null) {
-            throw new RuntimeException('Nium entity webhook customer mapping is unknown.');
+        $account->loadMissing('provider');
+        $customer = $payload['customerHashId'] ?? null;
+        $type = $payload['entityType'] ?? null;
+        $external = $payload['externalId'] ?? null;
+        if (strtolower((string) $account->provider?->code) !== 'nium'
+            || ! is_string($customer) || $customer === ''
+            || ! hash_equals((string) $account->external_customer_id, $customer)
+            || ! in_array($type, ['applicant', 'individual_stakeholder'], true)
+            || ! is_string($external) || $external === ''
+            || $account->customer_id_verified_at === null
+            || $account->security_conflict_at !== null || filled($account->security_conflict_reason)
+            || UserProviderAccount::query()->where('provider_id', $account->provider_id)
+                ->where('external_customer_id', $customer)->count() !== 1) {
+            throw new RuntimeException('Nium entity webhook account identity cannot be verified.');
         }
-        $metadata = (array) $account->metadata;
-        foreach ((array) ($metadata['nium_submit_kyc_attempts'] ?? []) as $key => $attempt) {
-            if (($attempt['entity_type'] ?? null) !== ($payload['entityType'] ?? null)
-                || ($attempt['external_id'] ?? null) !== ($payload['externalId'] ?? null)) {
-                continue;
+        // Reuse the approved-profile ownership/role checks, including historical IDs.
+        $profile = $account->user?->kycProfile;
+        if (! $profile instanceof KycProfile || (int) $profile->user_id !== (int) $account->user_id) {
+            throw new RuntimeException('Nium entity webhook profile ownership cannot be verified.');
+        }
+        $this->resolvePerson($profile, $external, $type);
+        foreach (['referenceId', 'kycMode'] as $field) {
+            if (isset($payload[$field]) && (! is_string($payload[$field]) || strlen($payload[$field]) > 128
+                || preg_match('/^[A-Za-z0-9._:-]+$/', $payload[$field]) !== 1)) {
+                throw new RuntimeException('Nium entity webhook contains invalid optional identity.');
             }
-            $attempt['entity_kyc_status'] = $payload['kycStatus'] ?? null;
-            $attempt['entity_status_updated_at'] = now()->toISOString();
-            if (filled($payload['referenceId'] ?? null)) {
-                $attempt['provider_reference_id'] = (string) $payload['referenceId'];
+        }
+        if (isset($payload['kycMode']) && ! in_array($payload['kycMode'], ['biometric_kyc', 'manual_kyc'], true)) {
+            throw new RuntimeException('Nium entity webhook KYC mode cannot be verified.');
+        }
+    }
+
+    public function reconcileEntityWebhook(WebhookEvent $event, ?UserProviderAccount $verifiedAccount = null): void
+    {
+        // A synthetic or unverified receipt must never mutate historical evidence.
+        if ($verifiedAccount === null || ! $event->exists
+            || (int) $event->provider_id !== (int) $verifiedAccount->provider_id
+            || $event->event_type !== 'CUSTOMER_ENTITY_KYC_STATUS'
+            || (filled($event->external_resource_id)
+                && $event->external_resource_id !== $verifiedAccount->external_customer_id)
+            || ! in_array($event->processing_status, ['processing', 'processed'], true)) {
+            throw new RuntimeException('Nium entity reconciliation requires a verified receipt and customer retrieval.');
+        }
+        OwnerFirst::account($verifiedAccount, function () use ($event, $verifiedAccount): void {
+            $account = UserProviderAccount::query()->whereKey($verifiedAccount->id)->lockForUpdate()->firstOrFail();
+            $payload = (array) $event->payload;
+            $this->assertEntityWebhookIdentity($account, $payload);
+            if ($account->reconciliation_status !== 'reconciled') {
+                throw new RuntimeException('Nium entity reconciliation requires authoritative customer state.');
             }
-            $metadata['nium_submit_kyc_attempts'][$key] = $attempt;
+            $metadata = (array) $account->metadata;
+            $status = app(NiumSafeValueProjector::class)->kycStatus($payload['kycStatus'] ?? null);
+            $identity = [
+                'entity_type' => $payload['entityType'],
+                'external_id' => $payload['externalId'],
+                'provider_reference_id' => $payload['referenceId'] ?? null,
+                'kyc_mode' => $payload['kycMode'] ?? null,
+            ];
+            $matches = [];
+            foreach ((array) ($metadata['nium_submit_kyc_attempts'] ?? []) as $key => $attempt) {
+                if (is_array($attempt) && ! in_array(null, $identity, true)
+                    && ($attempt['entity_type'] ?? null) === $identity['entity_type']
+                    && ($attempt['external_id'] ?? null) === $identity['external_id']
+                    && (! filled($attempt['kyc_mode'] ?? null) || $attempt['kyc_mode'] === $identity['kyc_mode'])
+                    && (! filled($attempt['provider_reference_id'] ?? null)
+                        || $attempt['provider_reference_id'] === $identity['provider_reference_id'])) {
+                    $matches[$key] = $attempt;
+                }
+            }
+            $current = collect((array) ($metadata['nium_entity_kyc_states'] ?? []))->filter(
+                fn ($state) => is_array($state) && ! in_array(null, $identity, true)
+                    && $this->matchesEntityIdentity($state, $identity)
+                    && ($state['source'] ?? null) === 'nium_v5_customer_get_response'
+                    && ($state['kyc_status'] ?? null) === $status,
+            );
+            $candidate = count($matches) === 1 ? reset($matches) : null;
+            if ($candidate === null || ($candidate['state'] ?? null) !== 'accepted'
+                || ! $this->matchesEntityIdentity($candidate, $identity)
+                || $current->count() !== 1 || $status === null || $status === 'unknown') {
+                Log::notice('Nium entity KYC attempt attribution unresolved.', [
+                    'provider_account_id' => $account->id, 'webhook_id' => $event->id,
+                    'candidate_count' => count($matches),
+                    'reason' => count($matches) > 1 ? 'ambiguous_attempt_identity' : 'unconfirmed_attempt_evidence',
+                ]);
+                return;
+            }
+            $key = array_key_first($matches);
+            $attempt = $matches[$key];
+            if (($attempt['entity_kyc_status'] ?? null) === $status) {
+                return;
+            }
+            // Submission state, original reference, URL and submission timestamps are immutable here.
+            $metadata['nium_submit_kyc_attempts'][$key] = [
+                ...$attempt, 'entity_kyc_status' => $status, 'entity_status_updated_at' => now()->toISOString(),
+            ];
             $account->forceFill(['metadata' => $metadata])->save();
-            return;
+        }, attempts: 3);
+    }
+
+    private function matchesEntityIdentity(array $record, array $identity): bool
+    {
+        foreach ($identity as $field => $value) {
+            if (($record[$field] ?? null) !== $value) {
+                return false;
+            }
         }
+
+        return true;
     }
 
     private function context(WebhookEvent $event): array
@@ -249,6 +342,10 @@ final class NiumHkSubmitKycService
             $account = UserProviderAccount::query()->whereKey($context['account']->id)->lockForUpdate()->firstOrFail();
             $key = $this->attemptKey($account->external_customer_id, $context['entity_type'], $context['external_id']);
             $metadata = (array) $account->metadata;
+            if ($context['entity_type'] === 'applicant') {
+                app(NiumHkApprovedKycMethod::class)->assertApplicantMode($account, 'biometric_kyc');
+            }
+            $this->assertNoIndependentManualSubmission($account, $context['entity_type']);
             $priorPost = ApiRequestLog::query()
                 ->where('provider_id', $account->provider_id)
                 ->where('user_id', $account->user_id)
@@ -272,6 +369,24 @@ final class NiumHkSubmitKycService
             $account->forceFill(['metadata' => $metadata])->save();
             return true;
         }, attempts: 3);
+    }
+
+    /** Called under the shared owner/account claim lock by both submission paths. */
+    public function assertNoIndependentManualSubmission(UserProviderAccount $account, string $entityType): void
+    {
+        if ($entityType !== 'applicant') {
+            return;
+        }
+        $selected = collect((array) data_get($account->metadata, 'nium_submit_kyc_attempts', []))
+            ->contains(fn ($attempt): bool => is_array($attempt)
+                && is_string($attempt['manual_reference_id'] ?? null)
+                && str_starts_with($attempt['manual_reference_id'], 'origin-wallet-independent-manual-'));
+        $recorded = ApiRequestLog::query()->where('provider_id', $account->provider_id)->where('user_id', $account->user_id)
+            ->where('operation', 'submit_kyc')->where('request_method', 'POST')
+            ->where('external_reference', 'like', 'origin-wallet-independent-manual-%')->exists();
+        if (data_get($account->metadata, 'nium_independent_manual_kyc_reference') !== null || $selected || $recorded) {
+            throw new RuntimeException('An explicitly selected independent Manual KYC submission blocks automatic or legacy Applicant submission.');
+        }
     }
 
     private function mark(array $context, string $state, ?int $httpStatus = null, mixed $redirectUrl = null, ?string $providerReference = null): void

@@ -139,6 +139,9 @@ Route::post('users/{user}/kyc-profile/approve', [UserKycSubmissionController::cl
 Route::post('users/{user}/kyc-profile/submit-kyc', [UserKycSubmissionController::class, 'submitKyc'])
     ->middleware('permission:kyc.approve')
     ->name('users.kyc-profile.submit-kyc');
+Route::post('users/{user}/kyc-profile/submit-manual-kyc', [UserKycSubmissionController::class, 'submitManualKyc'])
+    ->middleware('permission:kyc.approve')
+    ->name('users.kyc-profile.submit-manual-kyc');
 Route::post('users/{user}/kyc-profile/manual-kyc-resubmission-authorizations', [UserKycSubmissionController::class, 'authorizeManualKycResubmission'])
     ->middleware('permission:kyc.approve')
     ->name('users.kyc-profile.manual-kyc-resubmission-authorizations.store');

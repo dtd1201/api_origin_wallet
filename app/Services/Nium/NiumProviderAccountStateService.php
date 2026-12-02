@@ -36,10 +36,14 @@ class NiumProviderAccountStateService
         ?string $ipAddress = null,
         ?string $userAgent = null,
         ?string $requestId = null,
+        ?array $expectedKycMetadata = null,
     ): UserProviderAccount {
-        return OwnerFirst::account($providerAccount, function ($context) use ($providerAccount, $payload, $source, $ipAddress, $userAgent, $requestId): UserProviderAccount {
+        return OwnerFirst::account($providerAccount, function ($context) use ($providerAccount, $payload, $source, $ipAddress, $userAgent, $requestId, $expectedKycMetadata): UserProviderAccount {
             $providerAccount = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $this->assertNotReservedIncompleteCustomerRetryFixture($providerAccount);
+            if ($expectedKycMetadata !== null && $expectedKycMetadata !== self::kycMetadataSnapshot($providerAccount)) {
+                throw new RuntimeException('Nium KYC state changed during customer retrieval; a fresh retrieval is required.');
+            }
             try {
                 return $this->applyAuthenticatedStateToLockedAccount($providerAccount, $payload, $source);
             } catch (NiumProviderIdConflictException $exception) {
@@ -50,6 +54,11 @@ class NiumProviderAccountStateService
                 throw $exception;
             }
         });
+    }
+
+    public static function kycMetadataSnapshot(UserProviderAccount $account): array
+    {
+        return Arr::only((array) $account->metadata, ['nium_entity_kyc_states', 'nium_submit_kyc_attempts']);
     }
 
     public function applyRestrictiveNotification(
@@ -234,17 +243,7 @@ class NiumProviderAccountStateService
         return OwnerFirst::account($providerAccount, function () use ($providerAccount, $payload, $source): UserProviderAccount {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $before = $this->auditState($account);
-            $entityStates = (array) Arr::get((array) $account->metadata, 'nium_entity_kyc_states', []);
-
-            if (isset($payload['kycStatus'])) {
-                $entityKey = (string) ($payload['referenceId'] ?? $payload['entityType'] ?? 'customer');
-                $entityStates['ref_'.$this->safeValues->fingerprint($entityKey)] = array_filter([
-                    'kyc_status' => $this->safeValues->kycStatus($payload['kycStatus']),
-                    'kyc_mode' => $this->safeValues->kycMode($payload['kycMode'] ?? null),
-                    'entity_type' => $this->safeValues->entityType($payload['entityType'] ?? null),
-                    'updated_at' => now()->toISOString(),
-                ], static fn ($value) => $value !== null && $value !== '');
-            }
+            $entityStates = $this->authenticatedStateProjector->entityStates($account, $payload, $source);
 
             $complianceStatus = $this->complianceStatus($payload, $account);
             $oddStatus = $this->oddStatus($payload, $account);
@@ -475,7 +474,10 @@ class NiumProviderAccountStateService
         UserProviderAccount $providerAccount,
     ): void {
         $submission->update(
-            $this->authenticatedStateProjector->submissionUpdates($providerAccount),
+            $this->authenticatedStateProjector->submissionUpdates(
+                $providerAccount,
+                (array) $submission->metadata,
+            ),
         );
     }
 

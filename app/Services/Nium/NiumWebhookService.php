@@ -233,7 +233,7 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
         }
 
         if ($this->providerAccountStateService->isCustomerLifecycleTemplate($template)) {
-            $this->processCustomerLifecyclePayload($provider, $payload, $request);
+            $this->processCustomerLifecyclePayload($provider, $payload, $request, $event);
 
             return;
         }
@@ -446,19 +446,23 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
         IntegrationProvider $provider,
         array $payload,
         ?Request $request,
+        ?WebhookEvent $event,
     ): void {
+        if ($request === null || strtolower((string) $provider->code) !== 'nium') {
+            throw new RuntimeException('Nium customer lifecycle authentication context is missing.');
+        }
+        $this->verifyCustomerLifecycleEnvelope($payload, $request);
         $providerAccount = $this->findCustomerProviderAccount($provider, $payload);
 
         if ($providerAccount === null) {
             throw new RuntimeException('Nium customer webhook could not be mapped to an existing onboarding account.');
         }
         $source = 'nium_webhook_notification:'.strtolower((string) $payload['template']);
-        if (strtoupper((string) $payload['template']) === 'CUSTOMER_ENTITY_KYC_STATUS') {
-            app(NiumHkSubmitKycService::class)->reconcileEntityWebhook(
-                new WebhookEvent(['provider_id' => $provider->id, 'external_resource_id' => $payload['customerHashId'] ?? null, 'payload' => $payload]),
-            );
-        }
         $this->assertNotificationIdentifiersMatch($providerAccount, $payload, $source, $request);
+        $isEntity = strtoupper((string) $payload['template']) === 'CUSTOMER_ENTITY_KYC_STATUS';
+        if ($isEntity) {
+            app(NiumHkSubmitKycService::class)->assertEntityWebhookIdentity($providerAccount, $payload);
+        }
         $providerAccount = $this->providerAccountStateService->applyRestrictiveNotification(
             $providerAccount,
             $payload,
@@ -484,6 +488,12 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
                 $payload,
                 $source,
             );
+            if ($isEntity) {
+                if ($event === null) {
+                    throw new RuntimeException('Nium entity webhook receipt is missing.');
+                }
+                app(NiumHkSubmitKycService::class)->reconcileEntityWebhook($event, $providerAccount);
+            }
             $providerAccount = $providerAccount->fresh();
             $rfiEvidence = $this->rfiWorkflowService->requiresAuthoritativeRfiFetch($providerAccount)
                 ? $this->corporateRfiService->fetch($providerAccount)
@@ -702,7 +712,8 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
     private function findCustomerProviderAccount(IntegrationProvider $provider, array $payload): ?UserProviderAccount
     {
         $customerHashId = $payload['customerHashId'] ?? null;
-        $externalReference = $payload['externalId'] ?? null;
+        $isEntity = strtoupper((string) ($payload['template'] ?? '')) === 'CUSTOMER_ENTITY_KYC_STATUS';
+        $externalReference = $isEntity ? null : ($payload['externalId'] ?? null);
 
         if (! filled($customerHashId) && ! filled($externalReference)) {
             return null;
@@ -725,6 +736,12 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
 
         if ($byCustomer !== null && $byExternalReference !== null && $byCustomer->id !== $byExternalReference->id) {
             throw new RuntimeException('Nium customer webhook identifiers map to different provider accounts.');
+        }
+
+        if ($isEntity && (! is_string($customerHashId) || $customerHashId === ''
+            || UserProviderAccount::query()->where('provider_id', $provider->id)
+                ->where('external_customer_id', $customerHashId)->count() !== 1)) {
+            throw new RuntimeException('Nium entity webhook customer mapping is ambiguous or incomplete.');
         }
 
         return $byCustomer ?? $byExternalReference;

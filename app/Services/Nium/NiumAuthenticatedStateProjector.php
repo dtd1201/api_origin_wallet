@@ -4,6 +4,7 @@ namespace App\Services\Nium;
 
 use App\Models\UserProviderAccount;
 use Illuminate\Support\Arr;
+use RuntimeException;
 
 class NiumAuthenticatedStateProjector
 {
@@ -54,42 +55,7 @@ class NiumAuthenticatedStateProjector
             $idsVerified,
         );
 
-        $entityStates = (array) Arr::get(
-            (array) $providerAccount->metadata,
-            'nium_entity_kyc_states',
-            [],
-        );
-
-        foreach ($this->nestedEntities($payload) as $entity) {
-            $reference = trim((string) ($entity['referenceId'] ?? ''));
-            if ($reference === '') {
-                continue;
-            }
-            $entityStates['ref_'.$this->safeValues->fingerprint($reference)] = array_filter([
-                'kyc_status' => $this->safeValues->kycStatus($entity['kycStatus'] ?? null),
-                'kyc_mode' => $this->safeValues->kycMode($entity['kycMode'] ?? null),
-                'entity_type' => $this->safeValues->entityType($entity['entityType'] ?? null),
-                'external_id' => filled($entity['externalId'] ?? null) ? (string) $entity['externalId'] : null,
-                'provider_reference_id' => $reference,
-                'source' => $source,
-                'updated_at' => now()->toISOString(),
-            ], static fn ($value) => $value !== null && $value !== '');
-        }
-
-        if (isset($payload['kycStatus'])) {
-            $entityKey = (string) (
-                $payload['referenceId']
-                ?? $payload['externalId']
-                ?? $payload['entityType']
-                ?? 'customer'
-            );
-            $entityStates['ref_'.$this->safeValues->fingerprint($entityKey)] = array_filter([
-                'kyc_status' => $this->safeValues->kycStatus($payload['kycStatus']),
-                'kyc_mode' => $this->safeValues->kycMode($payload['kycMode'] ?? null),
-                'entity_type' => $this->safeValues->entityType($payload['entityType'] ?? null),
-                'updated_at' => now()->toISOString(),
-            ], static fn ($value) => $value !== null && $value !== '');
-        }
+        $entityStates = $this->entityStates($providerAccount, $payload, $source);
 
         $metadata = ($this->metadataOwnership ?? new NiumProviderAccountMetadataOwnership)->merge(
             (array) $providerAccount->metadata,
@@ -129,26 +95,155 @@ class NiumAuthenticatedStateProjector
         ];
     }
 
+    /** Shared projection for authenticated retrievals and verified notifications.
+     * Notifications have no documented provider ordering token. They may enrich an
+     * identical observation, but may never replace an existing current observation.
+     */
+    public function entityStates(UserProviderAccount $account, array $payload, string $source): array
+    {
+        $states = (array) Arr::get((array) $account->metadata, 'nium_entity_kyc_states', []);
+        $notification = str_starts_with($source, 'nium_webhook_notification:');
+        $entities = $this->nestedEntities($payload);
+        if (array_key_exists('kycStatus', $payload)) {
+            $entities[] = $payload;
+        }
+
+        foreach ($entities as $entity) {
+            if (! array_key_exists('kycStatus', $entity) && ! filled($entity['referenceId'] ?? null)) {
+                continue;
+            }
+            $incoming = array_filter([
+                'kyc_status' => $this->safeValues->kycStatus($entity['kycStatus'] ?? null),
+                'kyc_mode' => $this->safeValues->kycMode($entity['kycMode'] ?? null),
+                'entity_type' => $this->safeValues->entityType($entity['entityType'] ?? null),
+                'external_id' => $this->entityIdentifier($entity['externalId'] ?? null),
+                'provider_reference_id' => $this->entityIdentifier($entity['referenceId'] ?? null),
+            ], static fn ($value) => $value !== null && $value !== '');
+            $type = $incoming['entity_type'] ?? null;
+            $external = $incoming['external_id'] ?? null;
+            $reference = $incoming['provider_reference_id'] ?? null;
+            if ($type === null || ($external === null && $reference === null)) {
+                throw new RuntimeException('Nium entity evidence has incomplete identity.');
+            }
+
+            $matches = [];
+            foreach ($states as $key => $state) {
+                if (! is_array($state) || ($state['entity_type'] ?? null) !== $type) {
+                    continue;
+                }
+                $sameExternal = $external !== null && ($state['external_id'] ?? null) === $external;
+                $sameReference = $reference !== null && (($state['provider_reference_id'] ?? null) === $reference
+                    || (! filled($state['provider_reference_id'] ?? null)
+                        && $key === 'ref_'.$this->safeValues->fingerprint($reference)));
+                if ($type === 'applicant' && $external !== null && filled($state['external_id'] ?? null) && ! $sameExternal) {
+                    throw new RuntimeException('Nium Applicant external identity conflicts with verified entity state.');
+                }
+                if ($sameReference && $external !== null && filled($state['external_id'] ?? null) && ! $sameExternal) {
+                    // A shared reference does not establish identity; keep separate entities.
+                    continue;
+                }
+                if ($sameExternal || ($sameReference && ($external === null || ! filled($state['external_id'] ?? null)))) {
+                    $matches[$key] = $state;
+                }
+            }
+            if (count($matches) > 1) {
+                if ($notification || $external === null || $reference === null
+                    || ! isset($incoming['kyc_mode'], $incoming['kyc_status'])
+                    || collect($matches)->contains(fn ($state) => ($state['external_id'] ?? null) !== $external)) {
+                    throw new RuntimeException('Nium current entity evidence is ambiguous.');
+                }
+                // A complete retrieval identifies the current entity without choosing
+                // a historical submission. Retire only superseded entity observations.
+                foreach (array_keys($matches) as $oldKey) {
+                    unset($states[$oldKey]);
+                }
+                $matches = [];
+            }
+            $key = array_key_first($matches);
+            $previous = $key === null ? [] : $matches[$key];
+            if ($notification && $previous !== []) {
+                foreach (['external_id', 'provider_reference_id', 'kyc_mode', 'kyc_status'] as $field) {
+                    if (isset($incoming[$field], $previous[$field]) && $incoming[$field] !== $previous[$field]) {
+                        // A delayed or conflicting notification cannot regress a retrieval.
+                        continue 2;
+                    }
+                }
+            }
+            if ($key === null) {
+                // Preserve legacy reference keys unless another identity already owns one.
+                $key = 'ref_'.$this->safeValues->fingerprint($reference ?? $external);
+                if (isset($states[$key])) {
+                    $key = 'ref_'.$this->safeValues->fingerprint(json_encode([$type, $external, $reference]));
+                    if (isset($states[$key])) {
+                        throw new RuntimeException('Nium entity metadata key conflicts with another identity.');
+                    }
+                }
+            }
+            $next = array_replace($previous, $incoming);
+            // A missing optional identifier/mode never erases verified identity.
+            if ($notification && $next === $previous) {
+                continue;
+            }
+            // Retrievals refresh the observation even if the status is unchanged,
+            // so an overlapping older response cannot pass the snapshot guard.
+            $states[$key] = [...$next, 'source' => $notification && $previous !== []
+                ? ($previous['source'] ?? $source) : $source, 'updated_at' => now()->toISOString(),
+                // Local compare-and-swap revision; never a provider session/correlation ID.
+                'local_observation_revision' => $notification
+                    ? ($previous['local_observation_revision'] ?? bin2hex(random_bytes(16)))
+                    : bin2hex(random_bytes(16)),
+            ];
+        }
+
+        return $states;
+    }
+
+    private function entityIdentifier(mixed $value): ?string
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        if (! is_string($value) || strlen($value) > 128 || preg_match('/^[A-Za-z0-9._:-]+$/', trim($value)) !== 1) {
+            throw new RuntimeException('Nium entity evidence contains an invalid identifier.');
+        }
+
+        return trim($value);
+    }
+
     private function nestedEntities(array $payload): array
     {
         $entities = [];
         if (is_array($payload['applicant'] ?? null)) {
-            $entities[] = [...$payload['applicant'], 'entityType' => 'applicant'];
+            $entities[] = $this->structuralEntity($payload['applicant'], 'applicant');
         }
         foreach ((array) Arr::get($payload, 'stakeholders.individual', []) as $entity) {
             if (is_array($entity)) {
-                $entities[] = [...$entity, 'entityType' => 'individual_stakeholder'];
+                $entities[] = $this->structuralEntity($entity, 'individual_stakeholder');
             }
         }
         foreach ((array) Arr::get($payload, 'stakeholders.corporate', []) as $entity) {
             if (is_array($entity)) {
-                $entities[] = [...$entity, 'entityType' => 'corporate'];
+                $entities[] = $this->structuralEntity($entity, 'corporate');
             }
         }
+
         return $entities;
     }
 
-    public function submissionUpdates(UserProviderAccount $providerAccount): array
+    private function structuralEntity(array $entity, string $type): array
+    {
+        if (array_key_exists('entityType', $entity)
+            && (! is_string($entity['entityType']) || strtolower(trim($entity['entityType'])) !== $type)) {
+            throw new RuntimeException('Nium nested entity type conflicts with its structural identity.');
+        }
+
+        return [...$entity, 'entityType' => $type];
+    }
+
+    public function submissionUpdates(
+        UserProviderAccount $providerAccount,
+        array $existingMetadata = [],
+    ): array
     {
         $status = match ($providerAccount->status) {
             'active' => 'approved',
@@ -165,12 +260,19 @@ class NiumAuthenticatedStateProjector
             'failure_reason' => $status === 'failed'
                 ? 'Nium onboarding returned an error state.'
                 : null,
-            'metadata' => $this->safeValues->submissionMetadata(
+            'metadata' => array_replace(
+                array_intersect_key($existingMetadata, array_flip([
+                    'approved_applicant_kyc_method',
+                    'approved_applicant_kyc_profile_id',
+                    'applicant_kyc_workflow',
+                ])),
+                $this->safeValues->submissionMetadata(
                 $providerAccount->provider_status,
                 $providerAccount->provider_sub_status,
                 $providerAccount->compliance_status,
                 $providerAccount->rfi_status,
-                $providerAccount->odd_status,
+                    $providerAccount->odd_status,
+                ),
             ),
         ];
     }
