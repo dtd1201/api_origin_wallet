@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="tests/kyc-offline-bootstrap.php" colors="true" cacheResult="false">
+    <testsuites>
+        <testsuite name="KYC harness safety">
+            <file>tests/Unit/KycOfflinePostgresTestResetSafetyTest.php</file>
+            <file>tests/Unit/KycOfflineHarnessTest.php</file>
+            <file>tests/Feature/KycOfflineApplicationTest.php</file>
+        </testsuite>
+        <testsuite name="KYC focused features">
+            <file>tests/Feature/NiumHkIndependentManualKycTest.php</file>
+            <file>tests/Feature/NiumHkAdminMethodOnboardingTest.php</file>
+            <file>tests/Feature/NiumKycPhaseOneReconciliationTest.php</file>
+        </testsuite>
+    </testsuites>
+    <php>
+        <env name="APP_ENV" value="testing" force="true"/>
+        <env name="KYC_OFFLINE_POSTGRES" value="1" force="true"/>
+        <!-- Do not clear D32 here: an inherited activation must fail closed. -->
+    </php>
+</phpunit>

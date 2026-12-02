@@ -14,12 +14,14 @@ trait OwnerFirstPostgresDatabase
 
     public function runDatabaseMigrations()
     {
-        Auto02bPostgresTestReset::assertSafe($this->app, DB::connection());
+        $resetter = KycOfflinePostgresTestReset::isSelected($this->app)
+            ? KycOfflinePostgresTestReset::class : Auto02bPostgresTestReset::class;
+        $resetter::assertSafe($this->app, DB::connection());
         $this->beforeRefreshingDatabase();
         $this->refreshTestDatabase();
         $this->afterRefreshingDatabase();
-        $this->beforeApplicationDestroyed(function (): void {
-            Auto02bPostgresTestReset::reset($this->app, DB::connection());
+        $this->beforeApplicationDestroyed(function () use ($resetter): void {
+            $resetter::reset($this->app, DB::connection());
         });
     }
 }
