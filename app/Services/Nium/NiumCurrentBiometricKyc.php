@@ -15,7 +15,7 @@ final class NiumCurrentBiometricKyc
     public function forUser(User $user): ?array
     {
         try {
-            if (app(NiumHkApprovedKycMethod::class)->forUser((int) $user->id) === 'manual_kyc') {
+            if (app(NiumHkApprovedKycMethod::class)->usesManualWorkflow((int) $user->id)) {
                 return null;
             }
         } catch (\RuntimeException) {

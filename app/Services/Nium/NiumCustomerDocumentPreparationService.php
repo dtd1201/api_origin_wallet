@@ -36,7 +36,7 @@ class NiumCustomerDocumentPreparationService
 
         $pendingDocumentCount = 0;
         $firstFailure = null;
-        $manualIntent = app(NiumHkApprovedKycMethod::class)->forUser((int) $user->id) === 'manual_kyc';
+        $manualIntent = app(NiumHkApprovedKycMethod::class)->usesManualWorkflow((int) $user->id);
 
         foreach (
             $this->documentResolver->forProfile($profile)

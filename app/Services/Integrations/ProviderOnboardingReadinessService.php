@@ -17,7 +17,7 @@ class ProviderOnboardingReadinessService
         private readonly StagingAmlProviderUnavailableBypass $stagingAmlBypass,
     ) {}
 
-    public function assertReady(IntegrationProvider $provider, User $user): KycProviderSubmission
+    public function assertReady(IntegrationProvider $provider, User $user, bool $allowCompletedSubmission = false): KycProviderSubmission
     {
         $submission = KycProviderSubmission::query()
             ->where('user_id', $user->id)
@@ -46,7 +46,9 @@ class ProviderOnboardingReadinessService
             $this->reject($provider, $user, null, 'nium_submission_not_ready', 'internal_kyc_bridge', 'Nium submission tracking was not prepared from the approved internal KYC profile.');
         }
 
-        if (! in_array($submission->status, ['pending', 'submitted'], true)) {
+        if (! in_array($submission->status, ['pending', 'submitted'], true)
+            && ! ($allowCompletedSubmission && $submission->status === 'approved'
+                && app(\App\Services\Nium\NiumHkApprovedKycMethod::class)->manualInitiated($submission))) {
             $this->reject($provider, $user, $submission, 'nium_submission_invalidated', 'internal_kyc_bridge', 'Nium submission tracking was invalidated by a later compliance change.');
         }
 

@@ -6,7 +6,7 @@ use App\Models\{ApiRequestLog, AuditLog, KycProfile, KycProviderSubmission, User
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
 
-/** Local approval intent. It never projects or changes a provider KYC mode. */
+/** Local approval and explicit submission intent; neither changes provider KYC mode. */
 final class NiumHkApprovedKycMethod
 {
     public const FIELD = 'approved_applicant_kyc_method';
@@ -139,16 +139,17 @@ final class NiumHkApprovedKycMethod
             $profile = $user->kycProfile()->lockForUpdate()->first();
             if ($submission === null || $profile === null
                 || (int) $submission->kyc_profile_id !== (int) $profile->id
-                || $this->forUser((int) $user->id) !== 'manual_kyc'
-                || ! in_array($submission->status, ['pending', 'submitted'], true)
+                || $submission->reviewed_by_user_id === null || $submission->reviewed_at === null
+                || ! in_array($submission->status, ['pending', 'submitted', 'approved'], true)
                 || ! in_array($profile->status, ['approved', 'verified'], true)
                 || ! in_array($user->fresh()->kyc_status, ['approved', 'verified'], true)
                 || $profile->applicant_type !== 'business'
                 || strtoupper((string) data_get($profile->metadata, 'nium_region')) !== 'HK'
                 || strtolower((string) data_get($profile->metadata, 'nium_kyc_type')) !== 'full'
                 || $submission->provider?->status !== 'active') {
-                throw new RuntimeException('Manual submission requires an eligible HK Corporate Full application approved for Manual KYC.');
+                throw new RuntimeException('Manual submission requires an eligible HK Corporate Full application with valid internal approval.');
             }
+            $this->forUser((int) $user->id); // Validate any retained method without replacing it.
             if ($this->manualInitiated($submission)) {
                 return $submission; // Keep the original actor, application and logical operation.
             }
@@ -180,11 +181,23 @@ final class NiumHkApprovedKycMethod
             && is_string($marker['initiated_at'] ?? null) && $marker['initiated_at'] !== '';
     }
 
+    /** Explicit Manual action takes precedence for this operation, preserving the original approval. */
+    public function usesManualWorkflow(int $userId, ?int $providerId = null): bool
+    {
+        $approved = $this->forUser($userId, $providerId);
+        $submission = $this->submission($userId, $providerId);
+        $workflow = (array) data_get($submission?->metadata, 'applicant_kyc_workflow', []);
+        if (array_key_exists('admin_initiation', $workflow) && ! $this->manualInitiated($submission)) {
+            throw new RuntimeException('Manual initiation evidence requires review.');
+        }
+        return $approved === 'manual_kyc' || ($submission !== null && $this->manualInitiated($submission));
+    }
+
     public function assertManualInitiated(UserProviderAccount $account): void
     {
         // Preserve Phase 02's explicit internal legacy contract. All approved-method
         // orchestration and the new Admin endpoint additionally require this marker.
-        if ($this->forUser((int) $account->user_id, (int) $account->provider_id) === 'manual_kyc'
+        if ($this->forUser((int) $account->user_id, (int) $account->provider_id) !== null
             && ! $this->manualInitiated($this->submission((int) $account->user_id, (int) $account->provider_id))) {
             throw new RuntimeException('An explicit authorized Admin Submit Manual KYC action is required.');
         }
@@ -193,12 +206,14 @@ final class NiumHkApprovedKycMethod
     public function assertApplicantMode(UserProviderAccount $account, string $mode): void
     {
         $approved = $this->forUser((int) $account->user_id, (int) $account->provider_id);
-        if ($approved !== null && $approved !== $mode) {
+        $manual = $this->usesManualWorkflow((int) $account->user_id, (int) $account->provider_id);
+        if (($mode === 'biometric_kyc' && $manual)
+            || ($mode === 'manual_kyc' && $approved !== null && ! $manual)) {
             throw new RuntimeException('Applicant submission conflicts with the persisted Admin-approved KYC method.');
         }
-        if ($approved !== null) {
+        if ($approved !== null || $manual) {
             $submission = $this->submission((int) $account->user_id, (int) $account->provider_id);
-            if (! in_array($submission->status, ['pending', 'submitted'], true)
+            if (! in_array($submission->status, $mode === 'manual_kyc' ? ['pending', 'submitted', 'approved'] : ['pending', 'submitted'], true)
                 || ! KycProfile::query()->whereKey($submission->kyc_profile_id)->where('user_id', $account->user_id)
                     ->whereIn('status', ['approved', 'verified'])->exists()
                 || ! User::query()->whereKey($account->user_id)->whereIn('kyc_status', ['approved', 'verified'])->exists()) {

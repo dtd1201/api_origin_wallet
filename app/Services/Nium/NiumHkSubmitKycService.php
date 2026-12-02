@@ -95,7 +95,7 @@ final class NiumHkSubmitKycService
         $results = [];
         foreach ((array) data_get($account->metadata, 'nium_entity_kyc_states', []) as $state) {
             if (($state['entity_type'] ?? null) === 'applicant'
-                && app(NiumHkApprovedKycMethod::class)->forUser((int) $account->user_id, (int) $account->provider_id) === 'manual_kyc') {
+                && app(NiumHkApprovedKycMethod::class)->usesManualWorkflow((int) $account->user_id, (int) $account->provider_id)) {
                 continue; // Applicant intent does not prevent stakeholder submission.
             }
             if (($state['kyc_status'] ?? null) !== 'kyc_required'
@@ -376,6 +376,10 @@ final class NiumHkSubmitKycService
     {
         if ($entityType !== 'applicant') {
             return;
+        }
+        $approval = app(NiumHkApprovedKycMethod::class)->submission((int) $account->user_id, (int) $account->provider_id);
+        if (array_key_exists('admin_initiation', (array) data_get($approval?->metadata, 'applicant_kyc_workflow', []))) {
+            throw new RuntimeException('Explicit Manual Applicant intent blocks competing Applicant submission.');
         }
         $selected = collect((array) data_get($account->metadata, 'nium_submit_kyc_attempts', []))
             ->contains(fn ($attempt): bool => is_array($attempt)

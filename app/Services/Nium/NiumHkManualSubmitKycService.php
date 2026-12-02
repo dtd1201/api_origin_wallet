@@ -63,11 +63,11 @@ final class NiumHkManualSubmitKycService
         $retrievedPayload = null;
         $this->customerOnboarding->retrieveCustomer($account, user: $user, retrievedPayload: $retrievedPayload);
         $observedApplicant = $retrievedPayload['applicant'] ?? null;
-        if (! is_array($observedApplicant) || ($observedApplicant['kycMode'] ?? null) !== 'manual_kyc'
-            || ($observedApplicant['kycStatus'] ?? null) !== 'kyc_required'
+        if (! is_array($observedApplicant)
+            || ! in_array($observedApplicant['kycStatus'] ?? null, ['kyc_required', 'retry'], true)
             || ! is_string($observedApplicant['externalId'] ?? null)
             || ! is_string($observedApplicant['referenceId'] ?? null)) {
-            throw new RuntimeException('A complete fresh Manual Applicant GET is required; unverified cross-mode submission is blocked.');
+            throw new RuntimeException('A complete fresh Applicant GET with eligible KYC status is required.');
         }
         $account = $account->fresh();
         $context = $this->standardManualContext($account, $reference);
@@ -131,14 +131,14 @@ final class NiumHkManualSubmitKycService
         $entity = $entities->count() === 1 ? $entities->sole() : [];
         $external = $entity['external_id'] ?? null;
         if (($entity['source'] ?? null) !== 'nium_v5_customer_get_response'
-            || ($entity['kyc_mode'] ?? null) !== 'manual_kyc' || ($entity['kyc_status'] ?? null) !== 'kyc_required'
+            || ! in_array($entity['kyc_status'] ?? null, ['kyc_required', 'retry'], true)
             || ! in_array($external, ['origin-wallet-applicant-'.$person->id, 'origin-wallet-person-'.$person->id], true)
             || ! is_string($entity['provider_reference_id'] ?? null) || $entity['provider_reference_id'] === '') {
-            throw new RuntimeException('Standard Manual KYC requires one authenticated manual_kyc kyc_required Applicant; unverified cross-mode submission is blocked.');
+            throw new RuntimeException('Standard Manual KYC requires one authenticated Applicant with kyc_required or retry status.');
         }
         app(NiumHkSubmitKycService::class)->assertEntityWebhookIdentity($account, [
             'customerHashId' => $account->external_customer_id, 'entityType' => 'applicant',
-            'externalId' => $external, 'referenceId' => $entity['provider_reference_id'], 'kycMode' => 'manual_kyc',
+            'externalId' => $external, 'referenceId' => $entity['provider_reference_id'],
         ]);
 
         [$passport, $address] = $this->standardManualDocuments($person);
@@ -260,30 +260,94 @@ final class NiumHkManualSubmitKycService
         if (! is_array($attempts) || ($attempts !== [] && array_is_list($attempts))) {
             throw new RuntimeException('Standard Manual KYC cannot resolve malformed submission history.');
         }
+        $logs = ApiRequestLog::query()->with('niumExchangeEvidence')
+            ->where('provider_id', $account->provider_id)->where('user_id', $account->user_id)
+            ->where('operation', 'submit_kyc')->where('request_method', 'POST')->get();
+        // Also inspect retained logs when the bounded projection no longer contains an attempt.
+        $historicalBiometric = [];
+        foreach ($logs as $log) {
+            if (data_get($log->request_body, 'entityType') === 'individual_stakeholder') {
+                continue; // Independent Stakeholder processing is unchanged.
+            }
+            $historicalBiometric[$log->id] = $this->completedBiometricSubmission($account, $log);
+        }
         foreach ($attempts as $attempt) {
-            // Initial standard Manual admission does not establish a cross-mode
-            // switch or authorize a new replay of an earlier Applicant attempt.
-            if (! is_array($attempt) || ($attempt['entity_type'] ?? null) !== 'individual_stakeholder'
-                || ! is_string($attempt['external_id'] ?? null) || $attempt['external_id'] === '') {
+            if (is_array($attempt) && ($attempt['entity_type'] ?? null) === 'individual_stakeholder'
+                && is_string($attempt['external_id'] ?? null) && $attempt['external_id'] !== '') {
+                app(NiumHkSubmitKycService::class)->assertEntityWebhookIdentity($account, [
+                    'customerHashId' => $account->external_customer_id, 'entityType' => 'individual_stakeholder',
+                    'externalId' => $attempt['external_id'],
+                ]);
+                continue;
+            }
+            $historical = is_array($attempt) && is_int($attempt['submit_kyc_log_id'] ?? null)
+                ? ($historicalBiometric[$attempt['submit_kyc_log_id']] ?? null) : null;
+            if (! is_array($attempt) || ($attempt['entity_type'] ?? null) !== 'applicant'
+                || ($attempt['kyc_mode'] ?? null) !== 'biometric_kyc'
+                || ! in_array($attempt['state'] ?? null, ['accepted', 'rejected'], true)
+                || $historical === null || $attempt['state'] !== $historical['state']
+                || ($attempt['external_id'] ?? null) !== $historical['external_id']
+                || ($historical['state'] === 'accepted'
+                    && ($attempt['provider_reference_id'] ?? null) !== $historical['provider_reference_id'])) {
                 throw new RuntimeException('Existing Applicant or unresolved submission history blocks a new standard Manual KYC attempt.');
             }
-            app(NiumHkSubmitKycService::class)->assertEntityWebhookIdentity($account, [
-                'customerHashId' => $account->external_customer_id, 'entityType' => 'individual_stakeholder',
-                'externalId' => $attempt['external_id'],
-            ]);
         }
-        // Metadata projection is bounded. Retained transport logs also prevent
-        // replay if a previous Applicant claim has fallen out of that projection.
-        $logs = ApiRequestLog::query()->where('provider_id', $account->provider_id)->where('user_id', $account->user_id)
-            ->where('operation', 'submit_kyc')->where('request_method', 'POST')->get();
-        foreach ($logs as $log) {
-            // Transport paths redact customer IDs. The unique user/provider
-            // account binding is the available retained scope; do not infer
-            // that a redacted or incomplete path belongs to another customer.
-            if (data_get($log->request_body, 'entityType') !== 'individual_stakeholder') {
+    }
+
+    /**
+     * A finished HTTP exchange is historical only alongside a fresh eligible GET at claim time.
+     * Acceptance alone is not completion of KYC. Missing/unknown transport evidence stays blocked.
+     */
+    private function completedBiometricSubmission(UserProviderAccount $account, ApiRequestLog $log): array
+    {
+        $evidence = $log->niumExchangeEvidence;
+        $bodies = [];
+        foreach (['request', 'response'] as $side) {
+            $raw = $evidence?->getAttribute('raw_'.$side.'_body');
+            $hash = $evidence?->getAttribute($side.'_body_sha256');
+            if (! $evidence?->response_received || ! is_string($raw) || ! is_string($hash)
+                || strlen($raw) !== $evidence->getAttribute($side.'_byte_length')
+                || ! hash_equals($hash, hash('sha256', $raw))) {
                 throw new RuntimeException('Retained Applicant submission evidence prevents unsafe standard Manual KYC replay.');
             }
+            $bodies[$side] = json_decode($raw, true);
         }
+        $request = $bodies['request'];
+        $response = $bodies['response'];
+        $path = (string) parse_url((string) $evidence->request_url, PHP_URL_PATH);
+        // Production logs redact the customer path. The unique user/provider
+        // account and owned entity identity below retain the binding.
+        if ($evidence->request_method !== 'POST' || $evidence->request_url !== $log->request_url
+            || (! str_ends_with(rtrim($path, '/'), '/customer/'.$account->external_customer_id.'/submitKyc')
+                && ! str_ends_with(rtrim($path, '/'), '/customer/[REDACTED]/submitKyc'))
+            || ! is_array($request) || ($request['region'] ?? null) !== 'HK'
+            || ($request['entityType'] ?? null) !== 'applicant' || ($request['kycMode'] ?? null) !== 'biometric_kyc'
+            || ! is_string($request['entityReferenceId'] ?? null) || $request['entityReferenceId'] === '') {
+            throw new RuntimeException('Retained Applicant submission evidence prevents unsafe standard Manual KYC replay.');
+        }
+        $external = $response['externalId'] ?? null;
+        // A rejected exchange may not return entity identity. Recover only from
+        // the exact owned provider reference, never from another customer or mode.
+        if (! is_string($external)) {
+            $entities = collect((array) data_get($account->metadata, 'nium_entity_kyc_states', []))
+                ->filter(fn ($entity) => is_array($entity) && ($entity['entity_type'] ?? null) === 'applicant'
+                    && ($entity['provider_reference_id'] ?? null) === $request['entityReferenceId']);
+            $external = $entities->count() === 1 ? ($entities->sole()['external_id'] ?? null) : null;
+        }
+        app(NiumHkSubmitKycService::class)->assertEntityWebhookIdentity($account, [
+            'customerHashId' => $account->external_customer_id, 'entityType' => 'applicant', 'externalId' => $external,
+        ]);
+        if ((int) $log->response_status >= 400 && (int) $log->response_status < 500 && ! $log->is_success) {
+            return ['state' => 'rejected', 'external_id' => $external];
+        }
+        if (! $log->is_success || (int) $log->response_status < 200 || (int) $log->response_status >= 300
+            || ! is_array($response) || ($response['entityType'] ?? null) !== 'applicant'
+            || ($response['kycMode'] ?? null) !== 'biometric_kyc'
+            || ! in_array($response['kycStatus'] ?? null, ['initiated', 'submitted'], true)
+            || ! is_string($response['referenceId'] ?? null) || $response['referenceId'] === '') {
+            throw new RuntimeException('Retained Applicant submission evidence prevents unsafe standard Manual KYC replay.');
+        }
+        return ['state' => 'accepted', 'external_id' => $external, 'provider_reference_id' => $response['referenceId']];
     }
 
     public function submit(User $user, ?string $idempotencyKey = null): array

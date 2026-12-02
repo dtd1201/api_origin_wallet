@@ -14,7 +14,7 @@ final class NiumHkApprovedKycWorkflow
 {
     private const STATES = ['awaiting_admin_submit', 'queued', 'awaiting_provider', 'waiting_provider_eligibility', 'waiting_documents',
         'eligible_first_submission', 'submitting', 'accepted', 'rejected', 'unknown', 'response_review', 'blocked'];
-    private const CONDITIONS = ['provider_manual_initial_mode_unverified', 'documents_processing',
+    private const CONDITIONS = ['provider_applicant_eligibility_unverified', 'documents_processing',
         'manual_document_prerequisite_missing', 'proof_of_address_contract_unverified',
         'onboarding_unconfirmed', 'admission_review_required', 'reservation_requires_review'];
 
@@ -35,8 +35,8 @@ final class NiumHkApprovedKycWorkflow
     {
         OwnerFirst::outside();
         if (strtolower((string) $provider->code) !== 'nium' || $provider->status !== 'active'
-            || $this->methods->forUser((int) $user->id, (int) $provider->id) !== 'manual_kyc') {
-            throw new RuntimeException('Independent Manual KYC requires persisted Admin Manual approval.');
+            || $this->methods->usesManualWorkflow((int) $user->id, (int) $provider->id) === false) {
+            throw new RuntimeException('Independent Manual KYC requires internal approval and explicit Manual intent.');
         }
         $approval = $this->methods->submission((int) $user->id, (int) $provider->id);
         if (! $this->methods->manualInitiated($approval)) {
@@ -47,7 +47,7 @@ final class NiumHkApprovedKycWorkflow
             return ['state' => 'submitting', 'condition' => null, 'retry' => true];
         }
         try {
-            $submission = $this->readiness->assertReady($provider, $user->fresh());
+            $submission = $this->readiness->assertReady($provider, $user->fresh(), allowCompletedSubmission: true);
             $account = UserProviderAccount::query()->where('user_id', $user->id)->where('provider_id', $provider->id)->first();
             if ($account !== null && data_get($account->metadata, 'nium_independent_manual_kyc_reference') !== null) {
                 // Re-enter with the SAME logical key only. Phase 02 returns the
@@ -79,7 +79,9 @@ final class NiumHkApprovedKycWorkflow
                 }
                 $this->methods->assertApplicantMode($current, 'manual_kyc');
                 $submission = $this->methods->submission((int) $user->id, (int) $provider->id);
-                $this->compliance->markNiumSubmissionSubmitted($submission, (int) $current->id);
+                if ($submission->status !== 'approved') {
+                    $this->compliance->markNiumSubmissionSubmitted($submission, (int) $current->id);
+                }
             });
             $payload = null;
             $account = $this->onboarding->retrieveCustomer($account->fresh(), user: $user, retrievedPayload: $payload);
@@ -91,10 +93,10 @@ final class NiumHkApprovedKycWorkflow
                         : 'manual_document_prerequisite_missing', $account);
             }
             $applicant = $payload['applicant'] ?? null;
-            if (! is_array($applicant) || ($applicant['kycMode'] ?? null) !== 'manual_kyc'
-                || ($applicant['kycStatus'] ?? null) !== 'kyc_required'
+            if (! is_array($applicant)
+                || ! in_array($applicant['kycStatus'] ?? null, ['kyc_required', 'retry'], true)
                 || ! is_string($applicant['externalId'] ?? null) || ! is_string($applicant['referenceId'] ?? null)) {
-                return $this->record($user, $provider, 'waiting_provider_eligibility', 'provider_manual_initial_mode_unverified', $account);
+                return $this->record($user, $provider, 'waiting_provider_eligibility', 'provider_applicant_eligibility_unverified', $account);
             }
             try {
                 $preparation = $this->manual->prepareApplicantManualDocuments($user);
@@ -127,7 +129,7 @@ final class NiumHkApprovedKycWorkflow
         $accounts = UserProviderAccount::query()->where('provider_id', $event->provider_id)->where('external_customer_id', $customer)->get();
         if ($accounts->count() === 1) {
             $account = $accounts->sole();
-            if ($this->methods->forUser((int) $account->user_id, (int) $account->provider_id) === 'manual_kyc') {
+            if ($this->methods->usesManualWorkflow((int) $account->user_id, (int) $account->provider_id)) {
                 $result = $this->advance($account->user, $account->provider);
                 if ($result['retry'] ?? false) {
                     \App\Jobs\Nium\ContinueNiumCustomerOnboardingJob::dispatch((int) $account->user_id, (int) $account->provider_id)
@@ -142,7 +144,7 @@ final class NiumHkApprovedKycWorkflow
     {
         return OwnerFirst::users([$user->id], function () use ($user, $provider, $state, $condition, $account, $retry): array {
             if (! in_array($state, self::STATES, true) || ($condition !== null && ! in_array($condition, self::CONDITIONS, true))
-                || $this->methods->forUser((int) $user->id, (int) $provider->id) !== 'manual_kyc') {
+                || $this->methods->usesManualWorkflow((int) $user->id, (int) $provider->id) === false) {
                 throw new RuntimeException('Manual workflow state cannot be recorded against this approval.');
             }
             $submission = KycProviderSubmission::query()->where('user_id', $user->id)->where('provider_id', $provider->id)->lockForUpdate()->sole();
@@ -168,6 +170,7 @@ final class NiumHkApprovedKycWorkflow
         try {
             $approved = $this->methods->forUser((int) $user->id);
             $submission = $this->methods->submission((int) $user->id);
+            $manual = $this->methods->usesManualWorkflow((int) $user->id);
         } catch (RuntimeException) {
             return ['approved_method' => null, 'provider_mode' => null, 'current_status' => null,
                 'workflow_state' => 'blocked', 'condition' => 'invalid_approval', 'biometric_url' => null];
@@ -177,10 +180,10 @@ final class NiumHkApprovedKycWorkflow
             ->filter(fn ($entity) => is_array($entity) && ($entity['entity_type'] ?? null) === 'applicant')->values() : collect();
         $entity = $entities->count() === 1 ? $entities->sole() : [];
         $workflow = data_get($submission?->metadata, 'applicant_kyc_workflow', []);
-        if ($approved === 'manual_kyc' && ! $this->methods->manualInitiated($submission)) {
+        if ($manual && ! $this->methods->manualInitiated($submission)) {
             $workflow = ['state' => 'awaiting_admin_submit', 'condition' => null];
         }
-        if ($approved === 'manual_kyc' && $accounts->count() === 1
+        if ($manual && $accounts->count() === 1
             && ($fence = data_get($accounts->sole()->metadata, 'nium_independent_manual_kyc_reference')) !== null) {
             $attempts = collect((array) data_get($accounts->sole()->metadata, 'nium_submit_kyc_attempts', []))
                 ->filter(fn ($attempt) => is_array($attempt) && ($attempt['manual_reference_id'] ?? null) === $fence
@@ -194,6 +197,6 @@ final class NiumHkApprovedKycWorkflow
             'current_status' => app(NiumSafeValueProjector::class)->kycStatus($entity['kyc_status'] ?? null),
             'workflow_state' => in_array($workflow['state'] ?? null, self::STATES, true) ? $workflow['state'] : null,
             'condition' => in_array($workflow['condition'] ?? null, self::CONDITIONS, true) ? $workflow['condition'] : null,
-            'biometric_url' => $approved === 'manual_kyc' ? null : data_get(app(NiumCurrentBiometricKyc::class)->forUser($user), 'url')];
+            'biometric_url' => $manual ? null : data_get(app(NiumCurrentBiometricKyc::class)->forUser($user), 'url')];
     }
 }

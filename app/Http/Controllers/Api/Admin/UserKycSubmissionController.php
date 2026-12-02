@@ -178,7 +178,7 @@ class UserKycSubmissionController extends Controller
                         ->delay(now()->addSeconds(30))->afterCommit();
                 }
             } catch (RuntimeException) {
-                return response()->json(['message' => 'Manual KYC requires an internally approved HK Corporate Full application with a valid Manual method decision. Existing Biometric decisions or unresolved submissions cannot be switched; review the application.',
+                return response()->json(['message' => 'Manual KYC requires an eligible internally approved HK Corporate Full application. Review any unresolved submission or invalid application evidence.',
                     'state' => 'blocked', 'condition' => 'manual_approval_required', 'biometric_url' => null,
                     'applicant_kyc' => $workflow->statusFor($user)], 409);
             } catch (Throwable) {
@@ -189,7 +189,7 @@ class UserKycSubmissionController extends Controller
             $state = $result['state'];
             $condition = $result['condition'];
             $message = match ($condition) {
-                'provider_manual_initial_mode_unverified' => 'Manual KYC is blocked until authenticated Nium details confirm an eligible Manual Applicant. Initial Manual-mode eligibility requires provider confirmation; no Biometric fallback will occur.',
+                'provider_applicant_eligibility_unverified' => 'Manual KYC requires authenticated Applicant identity and an eligible KYC status. Review current Nium details before submission.',
                 'proof_of_address_contract_unverified' => 'Manual KYC is blocked: approved Applicant Proof of Address evidence is missing and the provider contract for omitting it is unverified.',
                 'manual_document_prerequisite_missing' => 'Manual KYC is blocked: review approved Applicant passport/address documents and their Nium upload evidence.',
                 'documents_processing' => 'Manual KYC is pending while approved documents become available. The initiated operation will continue automatically.',

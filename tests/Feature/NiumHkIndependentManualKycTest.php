@@ -216,20 +216,38 @@ final class NiumHkIndependentManualKycTest extends TestCase
         app(NiumHkManualSubmitKycService::class)->submitApplicantManual($context['user'], $intent, $key);
     }
 
-    public function test_unverified_biometric_mode_is_not_switched_even_without_a_previous_attempt(): void
+    public static function eligibleApplicantModesAndStatuses(): array
+    {
+        return [
+            'biometric required' => ['biometric_kyc', 'kyc_required'],
+            'biometric retry' => ['biometric_kyc', 'retry'],
+            'omitted required' => [null, 'kyc_required'],
+            'omitted retry' => [null, 'retry'],
+        ];
+    }
+
+    #[DataProvider('eligibleApplicantModesAndStatuses')]
+    public function test_provider_mode_is_not_a_prerequisite_for_explicit_manual_submission(?string $mode, string $status): void
     {
         $context = $this->context();
-        $io = $this->transport($context, allowPost: false);
-        $io->currentMode = 'biometric_kyc';
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('unverified cross-mode submission is blocked');
-        $this->submit($context);
+        $io = $this->transport($context);
+        $io->currentMode = $mode;
+        $io->currentStatus = $status;
+        if ($mode === null) {
+            $io->omitCurrentField = 'kycMode';
+        }
+        $this->assertSame('accepted', $this->submit($context)['state']);
+        $this->assertSame('manual_kyc', $io->payload['kycMode']);
+        $this->assertSame($context['reference'], $io->payload['entityReferenceId']);
+        $this->assertSame(1, $io->posts);
+        $entity = collect($context['account']->fresh()->metadata['nium_entity_kyc_states'])->sole();
+        $this->assertSame($mode, $entity['kyc_mode'] ?? null);
     }
 
     public static function incompleteCurrentApplicants(): array
     {
         return array_map(static fn (string $field): array => [$field],
-            ['applicant', 'kycMode', 'kycStatus', 'externalId', 'referenceId']);
+            ['applicant', 'kycStatus', 'externalId', 'referenceId']);
     }
 
     #[DataProvider('incompleteCurrentApplicants')]
@@ -247,7 +265,7 @@ final class NiumHkIndependentManualKycTest extends TestCase
             $this->submit($context);
             $this->fail('Incomplete fresh GET inherited stale Manual permission.');
         } catch (RuntimeException $exception) {
-            $this->assertStringContainsString('complete fresh Manual Applicant GET is required', $exception->getMessage());
+            $this->assertStringContainsString('complete fresh Applicant GET with eligible KYC status is required', $exception->getMessage());
             $this->assertSame(0, $io->posts);
             $this->assertArrayNotHasKey('nium_independent_manual_kyc_reference', $context['account']->fresh()->metadata);
         }
@@ -256,9 +274,11 @@ final class NiumHkIndependentManualKycTest extends TestCase
     public static function priorApplicantAttempts(): array
     {
         return [
-            'active biometric' => ['biometric_kyc', 'accepted'],
+            'biometric missing completed transport evidence' => ['biometric_kyc', 'accepted'],
             'unknown biometric' => ['biometric_kyc', 'unknown'],
-            'rejected biometric still needs a switching contract' => ['biometric_kyc', 'rejected'],
+            'submitting biometric' => ['biometric_kyc', 'submitting'],
+            'response review biometric' => ['biometric_kyc', 'response_review'],
+            'rejected biometric missing completed transport evidence' => ['biometric_kyc', 'rejected'],
             'unknown manual' => ['manual_kyc', 'unknown'],
             'submitting manual' => ['manual_kyc', 'submitting'],
             'accepted manual' => ['manual_kyc', 'accepted'],
@@ -266,7 +286,7 @@ final class NiumHkIndependentManualKycTest extends TestCase
     }
 
     #[DataProvider('priorApplicantAttempts')]
-    public function test_prior_applicant_history_is_preserved_and_cannot_authorize_cross_mode_or_replay(string $mode, string $state): void
+    public function test_unresolved_or_incompletely_bound_applicant_history_is_preserved_and_blocks_replay(string $mode, string $state): void
     {
         $context = $this->context();
         $key = 'entity_'.str_repeat('a', 24);

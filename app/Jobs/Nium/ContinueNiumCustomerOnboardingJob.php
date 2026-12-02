@@ -60,7 +60,7 @@ class ContinueNiumCustomerOnboardingJob implements ShouldBeUnique, ShouldQueue
                 throw new RuntimeException('Nium onboarding continuation requires the Nium provider.');
             }
 
-            if (app(\App\Services\Nium\NiumHkApprovedKycMethod::class)->forUser($this->userId, $this->providerId) === 'manual_kyc') {
+            if (app(\App\Services\Nium\NiumHkApprovedKycMethod::class)->usesManualWorkflow($this->userId, $this->providerId)) {
                 $result = app(\App\Services\Nium\NiumHkApprovedKycWorkflow::class)->advance($user, $provider);
                 $this->logAttempt($attempt, $result['state'], 0);
                 if ($result['retry'] ?? false) {

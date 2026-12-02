@@ -193,21 +193,21 @@ final class NiumHkAdminMethodOnboardingTest extends TestCase
             app(NiumHkApprovedKycWorkflow::class)->idempotencyKey($submission, $context['account']));
     }
 
-    public static function unavailableModes(): array
+    public static function ineligibleStatuses(): array
     {
-        return [['biometric_kyc'], ['unknown'], [null]];
+        return [['initiated'], ['submitted'], ['approved'], ['rejected'], [null]];
     }
 
-    #[DataProvider('unavailableModes')]
-    public function test_unverified_provider_mode_holds_manual_without_biometric_fallback(?string $mode): void
+    #[DataProvider('ineligibleStatuses')]
+    public function test_ineligible_provider_status_holds_manual_without_biometric_fallback(?string $status): void
     {
         $context = $this->context();
         $this->approved($context);
         $io = $this->transport($context, allowPost: false);
-        $io->currentMode = $mode;
+        $io->currentStatus = $status;
         $result = $this->advance($context);
         $this->assertSame('waiting_provider_eligibility', $result['state']);
-        $this->assertSame('provider_manual_initial_mode_unverified', $result['condition']);
+        $this->assertSame('provider_applicant_eligibility_unverified', $result['condition']);
         $this->assertSame(0, $io->posts);
         $this->assertArrayNotHasKey('nium_independent_manual_kyc_reference', $context['account']->fresh()->metadata);
     }
@@ -309,10 +309,12 @@ final class NiumHkAdminMethodOnboardingTest extends TestCase
         $this->assertCount(1, $context['account']->fresh()->metadata['nium_submit_kyc_attempts']);
     }
 
-    public function test_manual_applicant_intent_does_not_block_stakeholder_submission(): void
+    #[DataProvider('manualAndBiometricApprovals')]
+    public function test_manual_applicant_intent_does_not_block_stakeholder_submission(string $method): void
     {
         $context = $this->context();
-        $this->approved($context);
+        $this->approved($context, $method, false);
+        app(NiumHkApprovedKycMethod::class)->initiateManual($context['user'], $this->admin());
         $person = $context['profile']->relatedPersons()->create(['relationship_type' => 'director', 'status' => 'approved',
             'legal_name' => 'Synthetic Stakeholder', 'residence_country_code' => 'VN']);
         $stakeholderContext = [...$context, 'person' => $person];
@@ -383,14 +385,120 @@ final class NiumHkAdminMethodOnboardingTest extends TestCase
         app(NiumHkSubmitKycService::class)->assertNoIndependentManualSubmission($context['account'], 'individual_stakeholder');
     }
 
-    public function test_biometric_approval_blocks_independent_manual_before_transport(): void
+    public static function manualAndBiometricApprovals(): array
+    {
+        return [['manual_kyc'], ['biometric_kyc']];
+    }
+
+    public static function existingApprovalMethods(): array
+    {
+        return [['biometric_kyc'], [null]];
+    }
+
+    #[DataProvider('existingApprovalMethods')]
+    public function test_existing_biometric_or_legacy_approval_can_explicitly_initiate_manual(?string $method): void
     {
         $context = $this->context();
-        $this->approved($context, 'biometric_kyc');
+        $submission = $this->approved($context, $method ?? 'biometric_kyc', false);
+        if ($method === null) {
+            $metadata = $submission->metadata;
+            unset($metadata['approved_applicant_kyc_method'], $metadata['approved_applicant_kyc_profile_id']);
+            $submission->update(['metadata' => $metadata]);
+        }
+        $io = $this->transport($context);
+        $io->currentMode = 'biometric_kyc';
+        $this->manualAction($context)->assertOk()->assertJsonPath('state', 'accepted')
+            ->assertJsonPath('applicant_kyc.approved_method', $method)->assertJsonPath('biometric_url', null);
+        $this->manualAction($context)->assertOk()->assertJsonPath('state', 'accepted');
+        $this->assertSame(1, $io->posts);
+        $this->assertSame('manual_kyc', $io->payload['kycMode']);
+        $this->assertSame($method, app(NiumHkApprovedKycMethod::class)->forUser($context['user']->id));
+        $this->assertTrue(app(NiumHkApprovedKycMethod::class)->manualInitiated($submission->fresh()));
+    }
+
+    public static function completedBiometricHistories(): array
+    {
+        return [['accepted', true], ['accepted', false], ['rejected', true]];
+    }
+
+    #[DataProvider('completedBiometricHistories')]
+    public function test_completed_biometric_history_allows_one_manual_post_and_preserves_evidence(string $state, bool $withAttempt): void
+    {
+        $context = $this->context();
+        $submission = $this->approved($context, 'biometric_kyc', false);
+        $submission->update(['status' => 'approved', 'approved_at' => now()->subDay()]);
+        $approvalBefore = $submission->fresh()->only(['reviewed_at', 'reviewed_by_user_id']);
+        app(NiumHkApprovedKycMethod::class)->initiateManual($context['user'], $this->admin());
+        $this->assertSame('approved', $submission->fresh()->status);
+        $this->assertNotNull($submission->fresh()->approved_at);
+        $request = ['region' => 'HK', 'entityType' => 'applicant', 'kycMode' => 'biometric_kyc',
+            'entityReferenceId' => $context['reference']];
+        $response = ['entityType' => 'applicant', 'externalId' => $context['external'],
+            'referenceId' => $context['reference'], 'kycMode' => 'biometric_kyc', 'kycStatus' => 'initiated',
+            'biometricUrl' => 'https://idv.nium.test/historical-session'];
+        $log = $this->capture($context, 'POST', '/api/v5/client/[REDACTED]/customer/[REDACTED]/submitKyc',
+            $request, $response, $state === 'accepted' ? 200 : 400,
+            operation: 'submit_kyc', reference: 'historical-biometric-operation');
+        $key = 'entity_'.str_repeat('b', 24);
+        $attempt = ['entity_type' => 'applicant', 'external_id' => $context['external'], 'kyc_mode' => 'biometric_kyc',
+            'state' => $state, 'provider_reference_id' => $context['reference'], 'submit_kyc_log_id' => $log->id,
+            'biometric_url' => $response['biometricUrl'], 'submit_kyc_log_at' => $log->created_at->toISOString()];
+        if ($withAttempt) {
+            $context['account']->update(['metadata' => ['nium_submit_kyc_attempts' => [$key => $attempt]]]);
+        }
+        $logBefore = $log->fresh()->getRawOriginal();
+        $evidenceBefore = $log->niumExchangeEvidence->fresh()->getRawOriginal();
+        $io = $this->transport($context);
+        $io->currentMode = 'biometric_kyc';
+        $io->currentStatus = 'retry';
+        $this->manualAction($context)->assertOk()->assertJsonPath('state', 'accepted');
+        $this->manualAction($context)->assertOk()->assertJsonPath('state', 'accepted');
+        $this->assertSame(1, $io->posts);
+        $this->assertSame('manual_kyc', $io->payload['kycMode']);
+        if ($withAttempt) {
+            $this->assertStrictJson($attempt, $context['account']->fresh()->metadata['nium_submit_kyc_attempts'][$key]);
+        }
+        $this->assertSame($logBefore, $log->fresh()->getRawOriginal());
+        $this->assertSame($evidenceBefore, $log->niumExchangeEvidence->fresh()->getRawOriginal());
+        $this->assertEquals($approvalBefore, $submission->fresh()->only(array_keys($approvalBefore)));
+        $this->assertSame('biometric_kyc', app(NiumHkApprovedKycMethod::class)->forUser($context['user']->id));
+        $this->assertNull(app(NiumCurrentBiometricKyc::class)->forUser($context['user']));
+    }
+
+    public static function manualComplianceReadiness(): array
+    {
+        return [['clear', true], ['pending_review', false]];
+    }
+
+    #[DataProvider('manualComplianceReadiness')]
+    public function test_previously_approved_customer_keeps_real_aml_readiness_gate(string $decision, bool $allowed): void
+    {
+        $context = $this->context();
+        $submission = $this->approved($context, 'biometric_kyc', false);
+        $submission->update(['status' => 'approved', 'approved_at' => now()->subDay()]);
+        $context['profile']->amlScreenings()->create(['user_id' => $context['user']->id,
+            'subject_type' => 'applicant', 'subject_id' => $context['person']->id,
+            'subject_name' => 'Synthetic Applicant', 'status' => 'completed', 'compliance_decision' => $decision]);
+        $this->app->forgetInstance(ProviderOnboardingReadinessService::class);
+        $io = $this->transport($context, allowPost: $allowed);
+        $this->manualAction($context)->assertStatus($allowed ? 200 : 409)
+            ->assertJsonPath('state', $allowed ? 'accepted' : 'blocked');
+        $this->assertSame($allowed ? 1 : 0, $io->posts);
+        if (! $allowed) {
+            $this->assertSame(0, $io->gets);
+            $this->assertTrue(AuditLog::query()->where('action', 'provider_onboarding.blocked')->exists());
+        }
+    }
+
+    public function test_explicit_manual_intent_fences_biometric_before_any_manual_reservation(): void
+    {
+        $context = $this->context();
+        $this->approved($context, 'biometric_kyc', false);
+        app(NiumHkApprovedKycMethod::class)->initiateManual($context['user'], $this->admin());
+        $this->assertArrayNotHasKey('nium_independent_manual_kyc_reference', $context['account']->fresh()->metadata);
         $this->mock(NiumService::class, fn (MockInterface $mock) => $mock->shouldNotReceive('get', 'post'));
         $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('persisted Admin-approved');
-        app(NiumHkManualSubmitKycService::class)->submitApplicantManual($context['user'], 'manual_kyc', 'wrong-method');
+        app(NiumHkSubmitKycService::class)->submit($this->event($context, 'kyc_required', 'biometric_kyc'));
     }
 
     public function test_unknown_outcome_duplicate_webhook_and_job_do_not_replay_or_fallback(): void
@@ -481,6 +589,7 @@ final class NiumHkAdminMethodOnboardingTest extends TestCase
         $submission = $this->approved($context);
         $io = $this->transport($context, allowPost: false);
         $io->currentMode = 'biometric_kyc';
+        $io->currentStatus = 'submitted';
         $this->advance($context);
         $submission->refresh()->update(['metadata' => [...$submission->metadata, 'secret' => 'must-not-serialize']]);
         $status = app(NiumHkApprovedKycWorkflow::class)->statusFor($context['user']);
@@ -584,14 +693,14 @@ final class NiumHkAdminMethodOnboardingTest extends TestCase
 
     public static function invalidManualApplications(): array
     {
-        return [['profile'], ['user'], ['biometric'], ['scope']];
+        return [['profile'], ['user'], ['scope']];
     }
 
     #[DataProvider('invalidManualApplications')]
-    public function test_manual_action_rejects_missing_approval_scope_or_conflicting_method(string $invalid): void
+    public function test_manual_action_rejects_missing_internal_approval_or_scope(string $invalid): void
     {
         $context = $this->context();
-        $submission = $this->approved($context, $invalid === 'biometric' ? 'biometric_kyc' : 'manual_kyc', false);
+        $submission = $this->approved($context, initiated: false);
         if ($invalid === 'profile') {
             $context['profile']->update(['status' => 'submitted']);
         } elseif ($invalid === 'user') {
@@ -628,15 +737,15 @@ final class NiumHkAdminMethodOnboardingTest extends TestCase
         app(NiumHkManualSubmitKycService::class)->submitApplicantManual($context['user'], 'manual_kyc', 'bypass-action');
     }
 
-    #[DataProvider('unavailableModes')]
-    public function test_manual_action_exposes_sanitized_provider_eligibility_hold(?string $mode): void
+    #[DataProvider('ineligibleStatuses')]
+    public function test_manual_action_exposes_sanitized_provider_eligibility_hold(?string $status): void
     {
         $context = $this->context();
         $this->approved($context, initiated: false);
         $io = $this->transport($context, allowPost: false);
-        $io->currentMode = $mode;
+        $io->currentStatus = $status;
         $response = $this->manualAction($context)->assertStatus(409)
-            ->assertJsonPath('condition', 'provider_manual_initial_mode_unverified')->assertJsonPath('biometric_url', null);
+            ->assertJsonPath('condition', 'provider_applicant_eligibility_unverified')->assertJsonPath('biometric_url', null);
         $this->assertSame(['message', 'state', 'condition', 'biometric_url', 'applicant_kyc'], array_keys($response->json()));
         $this->assertStringNotContainsString($context['external'], $response->getContent());
         $this->assertSame(0, $io->posts);
@@ -651,11 +760,12 @@ final class NiumHkAdminMethodOnboardingTest extends TestCase
         $this->assertSame(0, $io->posts);
     }
 
-    public function test_only_initiated_processing_documents_can_continue_to_first_manual_post(): void
+    #[DataProvider('manualAndBiometricApprovals')]
+    public function test_only_initiated_processing_documents_can_continue_to_first_manual_post(string $method): void
     {
         Queue::fake();
         $context = $this->context();
-        $submission = $this->approved($context, initiated: false);
+        $submission = $this->approved($context, $method, false);
         $context['document']->update(['metadata' => [...$context['document']->metadata, 'nium_file_state' => 'PROCESSING']]);
         $this->mock(NiumFileService::class, function (MockInterface $mock): void {
             $mock->shouldNotReceive('createFile');
@@ -674,10 +784,11 @@ final class NiumHkAdminMethodOnboardingTest extends TestCase
         $this->assertStrictJson($marker, $submission->fresh()->metadata['applicant_kyc_workflow']['admin_initiation']);
     }
 
-    public function test_manual_action_unknown_outcome_is_not_replayed_by_click_job_or_webhook(): void
+    #[DataProvider('manualAndBiometricApprovals')]
+    public function test_manual_action_unknown_outcome_is_not_replayed_by_click_job_or_webhook(string $method): void
     {
         $context = $this->context();
-        $this->approved($context, initiated: false);
+        $this->approved($context, $method, false);
         $io = $this->transport($context);
         $io->connectionFailure = true;
         $this->manualAction($context)->assertOk()->assertJsonPath('state', 'unknown');
