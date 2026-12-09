@@ -15,11 +15,12 @@ use Throwable;
 /** Per HTTP Quote invocation. Services only mark stages; the controller reports once. */
 final class NiumDynamicQuoteDiagnostics
 {
-    private const STAGES = ['eligibility', 'quote_preparation', 'wallet_transport', 'wallet_response_validation',
+    private const STAGES = ['eligibility', 'fee_transport', 'quote_preparation', 'wallet_transport', 'wallet_response_validation',
         'wallet_snapshot_persistence', 'quote_transport', 'quote_response_validation',
         'wallet_snapshot_validation', 'funds_validation', 'quote_persistence', 'quote_projection'];
 
     private const CODES = [
+        ...\App\Services\Nium\FeeEvidence\DynamicFeeObservation::REFUSALS,
         'dynamic_quote_contract_disabled', 'dynamic_beneficiary_or_customer_ineligible',
         'dynamic_corridor_unsupported', 'dynamic_same_currency_quote_contract_unverified',
         'dynamic_provider_account_ineligible', 'dynamic_usd_wallet_unavailable',

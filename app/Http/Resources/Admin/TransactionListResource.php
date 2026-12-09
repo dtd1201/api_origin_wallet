@@ -4,11 +4,13 @@ namespace App\Http\Resources\Admin;
 
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
+use App\Services\Nium\NiumDynamicFeeObservation;
 
 class TransactionListResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
+        $mapping = $this->resource->raw_data['dynamic_wallet_mapping'] ?? null;
         return [
             'id' => $this->id,
             'user_id' => $this->user_id,
@@ -20,7 +22,8 @@ class TransactionListResource extends JsonResource
             'direction' => $this->direction,
             'currency' => $this->currency,
             'amount' => $this->amount,
-            'fee_amount' => $this->fee_amount,
+            'fee_amount' => is_array($mapping) ? null : $this->fee_amount,
+            ...(is_array($mapping) ? ['fee_observation' => NiumDynamicFeeObservation::publicObservation($mapping)] : []),
             'status' => $this->status,
             'booked_at' => $this->booked_at,
             'value_date' => $this->value_date,

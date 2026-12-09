@@ -22,11 +22,13 @@ use Throwable;
 final class DynamicPayoutDispatcher
 {
     public function __construct(private readonly DynamicTransferConfirmationService $confirmation,
-        private readonly DynamicPayoutTransport $transport) {}
+        private readonly DynamicPayoutTransport $transport,
+        private readonly ?DynamicFinancialExecutionV2Executor $v2 = null) {}
 
     public function dispatch(string $id): void
     {
         OwnerFirst::outside();
+        if ($this->isV2($id)) { $this->v2Executor()->dispatch($id, $this); return; }
         DynamicPayoutGate::assertDispatchEnabled();
         try {
             $pending = NiumDynamicPayoutOutbox::query()->findOrFail($id);
@@ -108,6 +110,7 @@ final class DynamicPayoutDispatcher
     public function beginWire(string $id, string $token): void
     {
         OwnerFirst::outside();
+        if ($this->isV2($id)) { $this->v2Executor()->beginWire($id, $token); return; }
         DynamicPayoutGate::assertDispatchEnabled();
         $pending = NiumDynamicPayoutOutbox::query()->findOrFail($id);
         $this->confirmation->refreshForExecution(NiumDynamicIntent::query()->findOrFail($pending->intent_id));
@@ -129,6 +132,7 @@ final class DynamicPayoutDispatcher
     /** A lost worker may have sent the POST. Stale claims are never returned to held. */
     public function recoverInterrupted(string $id): void
     {
+        if ($this->isV2($id)) { $this->v2Executor()->recoverInterrupted($id); return; }
         $this->locked($id, function ($intent, $outbox, $reservation, $context): void {
             if ($outbox->state === 'held' && $intent->quote_expires_at->lessThanOrEqualTo(now())
                 && $outbox->attempts === 0 && $outbox->submission_started_at === null && $outbox->provider_reference === null) {
@@ -174,6 +178,22 @@ final class DynamicPayoutDispatcher
         }
     }
 
+    public function isV2(string $id): bool
+    {
+        $outbox = NiumDynamicPayoutOutbox::query()->findOrFail($id);
+        return (int) NiumDynamicIntent::query()->findOrFail($outbox->intent_id)->execution_contract_version === 2;
+    }
+
+    public function observeV2Webhook(string $id, array $data, ?string $reference, ?string $external): void
+    { $this->v2Executor()->observeWebhook($id, $data, $reference, $external); }
+
+    public function reconcileV2(string $id): void { $this->v2Executor()->reconcile($id); }
+
+    private function v2Executor(): DynamicFinancialExecutionV2Executor
+    {
+        return $this->v2 ?? app(DynamicFinancialExecutionV2Executor::class);
+    }
+
     /** Shared owner-first lock order with confirmation/cancellation. Callback must not perform I/O. */
     public function locked(string $id, callable $work): mixed
     {
@@ -186,6 +206,7 @@ final class DynamicPayoutDispatcher
         return OwnerFirst::users([$owner], function ($context) use ($owner, $found, $id, $work) {
             User::query()->lockForUpdate()->findOrFail($owner);
             $intent = NiumDynamicIntent::query()->lockForUpdate()->findOrFail($found->intent_id);
+            DynamicPayoutExecutionContract::assertHistoricalReader($intent);
             $reservation = NiumDynamicReservation::query()->where('intent_id', $intent->id)->lockForUpdate()->sole();
             $outbox = NiumDynamicPayoutOutbox::query()->lockForUpdate()->findOrFail($id);
 

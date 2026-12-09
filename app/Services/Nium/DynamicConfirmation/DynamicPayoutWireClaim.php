@@ -15,18 +15,22 @@ final readonly class DynamicPayoutWireClaim
 
     public function authorize(string $method, string $url, string $body, array $headers, bool $begin): void
     {
-        DynamicPayoutGate::assertDispatchEnabled();
         $outbox = NiumDynamicPayoutOutbox::query()->findOrFail($this->outboxId);
         $intent = NiumDynamicIntent::query()->findOrFail($outbox->intent_id);
+        DynamicPayoutGate::assertDispatchEnabled($intent);
+        $v2 = (int) $intent->execution_contract_version === 2;
+        if ($v2) {
+            $scope = DynamicFinancialExecutionV2Request::scope($intent);
+        } else DynamicPayoutExecutionContract::assertHistoricalReader($intent);
         $environment = DynamicPayoutEnvironment::configured();
-        $corridor = $intent->confirmed_terms['context']['corridor'];
-        $origin = $intent->confirmed_terms['context']['provider_origin'] ?? match ($corridor['environment']) {
+        $corridor = $v2 ? $scope : $intent->confirmed_terms['context']['corridor'];
+        $origin = ($v2 ? $scope['provider_origin'] : ($intent->confirmed_terms['context']['provider_origin'] ?? null)) ?? match ($corridor['environment']) {
             'production' => 'https://gateway.nium.com',
             'sandbox' => 'https://gatewaysandbox.nium.com',
             default => throw new RuntimeException('dynamic_provider_scope_unverified'),
         };
         $environment->assertBinding($origin, $corridor['environment']);
-        $client = $intent->confirmed_terms['context']['corridor']['client'];
+        $client = $corridor['client'];
         $path = '/api/v1/client/'.rawurlencode($client).'/customer/'.rawurlencode($intent->customer)
             .'/wallet/'.rawurlencode($intent->source_wallet).'/remittance';
         $header = null;
@@ -40,7 +44,8 @@ final readonly class DynamicPayoutWireClaim
             || ! is_string($outbox->claim_token) || ! hash_equals($outbox->claim_token, $this->token)
             || $header !== $outbox->operation_key || $outbox->state !== 'claimed' || $outbox->attempts !== 0
             || ! hash_equals($outbox->request_sha256, hash('sha256', $body))
-            || $outbox->request_json !== $body || DynamicPayoutRequest::json($intent, $outbox->operation_key) !== $body) {
+            || $outbox->request_json !== $body || ($v2 ? DynamicFinancialExecutionV2Request::json($intent, $outbox->operation_key)
+                : DynamicPayoutRequest::json($intent, $outbox->operation_key)) !== $body) {
             throw new RuntimeException('dynamic_payout_wire_claim_invalid');
         }
         if ($begin) {

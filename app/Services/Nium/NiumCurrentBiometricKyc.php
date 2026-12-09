@@ -14,17 +14,29 @@ final class NiumCurrentBiometricKyc
     /** @return array{status: string, mode: string, url: string, reference_id: string|null}|null */
     public function forUser(User $user): ?array
     {
+        try {
+            if (app(NiumHkApprovedKycMethod::class)->usesManualWorkflow((int) $user->id)) {
+                return null;
+            }
+        } catch (\RuntimeException) {
+            return null;
+        }
         $account = $user->providerAccounts()
             ->whereHas('provider', fn ($query) => $query->whereRaw('LOWER(code) = ?', ['nium']))
             ->latest('id')->first();
+        if ($account === null || ! filled($account->external_customer_id)
+            || $account->security_conflict_at !== null || filled($account->security_conflict_reason)) {
+            return null;
+        }
         $attempts = $account?->metadata['nium_submit_kyc_attempts'] ?? null;
         if (! is_array($attempts) || $attempts === []) {
             return null;
         }
 
-        $latest = collect(array_values($attempts))->filter(fn ($attempt) => is_array($attempt))->values()
+        $latest = collect(array_values($attempts))->filter(fn ($attempt) => is_array($attempt)
+            && ($attempt['entity_type'] ?? null) === 'applicant')->values()
             ->sortBy(fn (array $attempt, int $index) => sprintf('%020d-%020d',
-                $this->time($attempt['updated_at'] ?? $attempt['created_at'] ?? null), $index))->last();
+                $this->time($attempt['submit_kyc_log_at'] ?? $attempt['created_at'] ?? $attempt['updated_at'] ?? null), $index))->last();
         if (! is_array($latest)
             || strtolower((string) ($latest['state'] ?? '')) !== 'accepted'
             || strtolower((string) ($latest['kyc_mode'] ?? '')) !== 'biometric_kyc'
@@ -39,14 +51,17 @@ final class NiumCurrentBiometricKyc
             return null;
         }
 
-        $attemptAt = max($this->time($latest['submit_kyc_log_at'] ?? null), $this->time($latest['updated_at'] ?? null));
-        $attemptStatus = strtolower((string) ($latest['entity_kyc_status'] ?? $latest['kyc_status'] ?? ''));
-        if ($attemptStatus !== '' && ! in_array($attemptStatus, ['initiated', 'retry'], true)) {
+        $attemptAt = $this->time($latest['submit_kyc_log_at'] ?? $latest['created_at'] ?? $latest['updated_at'] ?? null);
+        $sameTime = collect($attempts)->filter(fn ($attempt) => is_array($attempt)
+            && ($attempt['entity_type'] ?? null) === 'applicant'
+            && $this->time($attempt['submit_kyc_log_at'] ?? $attempt['created_at'] ?? $attempt['updated_at'] ?? null) === $attemptAt);
+        if ($sameTime->count() !== 1 || $attemptAt === 0) {
             return null;
         }
-
-        $newerStatus = $this->newerEntityStatus($account, $externalId, $referenceId, $attemptAt);
-        if ($newerStatus !== null && ! in_array($newerStatus, ['initiated', 'retry'], true)) {
+        $attemptStatus = strtolower((string) ($latest['entity_kyc_status'] ?? $latest['kyc_status'] ?? ''));
+        $newerState = $this->newerEntityStatus($account, $externalId, $referenceId, $attemptAt);
+        $newerStatus = $newerState['status'] ?? null;
+        if ($newerState !== null && ! in_array($newerStatus, ['initiated', 'retry'], true)) {
             return null;
         }
 
@@ -61,11 +76,23 @@ final class NiumCurrentBiometricKyc
             return null;
         }
         if (isset($customerGet['status'], $customerGet['url'])) {
-            return $this->result($customerGet['status'], $customerGet['url'], $referenceId);
+            if ($newerStatus !== null && $newerStatus !== $customerGet['status']) {
+                // A raw retrieval may have lost the concurrent-write guard. Its
+                // completion timestamp cannot overrule accepted current metadata.
+                return null;
+            }
+            $status = $newerStatus ?? $customerGet['status'];
+
+            return in_array($status, ['initiated', 'retry'], true)
+                ? $this->result($status, $customerGet['url'], $referenceId) : null;
         }
 
-        if (in_array($attemptStatus, ['initiated', 'retry'], true) && $this->trustedAttemptUrl($latest, $url)) {
-            return $this->result($attemptStatus, $url, $referenceId);
+        $status = $newerStatus ?? $attemptStatus;
+        if ($status !== '' && ! in_array($status, ['initiated', 'retry'], true)) {
+            return null;
+        }
+        if (in_array($status, ['initiated', 'retry'], true) && $this->trustedAttemptUrl($latest, $url)) {
+            return $this->result($status, $url, $referenceId);
         }
 
         if (! $this->trustedAttemptUrl($latest, $url)) {
@@ -112,7 +139,7 @@ final class NiumCurrentBiometricKyc
         return 'initiated';
     }
 
-    /** @return array{status?: string, url?: string, terminal?: bool} */
+    /** @return array{status?: string, url?: string, terminal?: bool, at?: int} */
     private function customerGet(
         UserProviderAccount $account,
         string $externalId,
@@ -123,22 +150,28 @@ final class NiumCurrentBiometricKyc
         $logs = ApiRequestLog::query()->with('niumExchangeEvidence')->where('provider_id', $account->provider_id)
             ->where('user_id', $account->user_id)->where('request_method', 'GET')->where('is_success', true)
             ->whereBetween('response_status', [200, 299])
-            ->whereHas('niumExchangeEvidence', fn ($query) => $query->where('response_received', true))
             ->orderByDesc('created_at')->orderByDesc('id')->get();
 
         foreach ($logs as $log) {
-            if (! $this->logTargetsCustomer($log, $account)) {
+            if (! $this->logTargetsCustomer($log, $account, verifyEvidence: false)) {
                 continue;
             }
-            $customer = $this->evidenceBody($log->niumExchangeEvidence);
+            $customer = $this->logTargetsCustomer($log, $account)
+                ? $this->evidenceBody($log->niumExchangeEvidence) : null;
+            $observedAt = $this->time($log->created_at?->toISOString());
             $applicant = is_array($customer) ? ($customer['applicant'] ?? null) : null;
-            if (! is_array($applicant)
+            if (! is_array($customer) || ! is_array($applicant)) {
+                // Do not recover a link from older evidence past a corrupt current snapshot.
+                return $observedAt >= $attemptAt ? ['terminal' => true] : [];
+            }
+            $structuralType = ! array_key_exists('entityType', $applicant)
+                || (is_string($applicant['entityType']) && strtolower(trim($applicant['entityType'])) === 'applicant');
+            if (! $structuralType
                 || ! hash_equals((string) $account->external_customer_id, trim((string) ($customer['customerHashId'] ?? '')))
-                || strtolower((string) ($applicant['entityType'] ?? '')) !== 'applicant'
                 || ! hash_equals($externalId, trim((string) ($applicant['externalId'] ?? '')))
                 || ! hash_equals($referenceId, trim((string) ($applicant['referenceId'] ?? '')))
                 || strtolower((string) ($applicant['kycMode'] ?? '')) !== 'biometric_kyc') {
-                continue;
+                return $observedAt >= $attemptAt ? ['terminal' => true] : [];
             }
 
             $status = strtolower((string) ($applicant['kycStatus'] ?? ''));
@@ -158,7 +191,9 @@ final class NiumCurrentBiometricKyc
                     || (is_string($expectedFingerprint)
                         && preg_match('/^[a-f0-9]{16}$/', $expectedFingerprint) === 1
                         && hash_equals($expectedFingerprint, $this->fingerprint($evidenceUrl))))) {
-                return ['status' => $status, 'url' => $evidenceUrl];
+                // An older active observation cannot replace a later submission's session.
+                return $observedAt >= $attemptAt
+                    ? ['status' => $status, 'url' => $evidenceUrl, 'at' => $observedAt] : [];
             }
 
             return $observedAt > $attemptAt ? ['terminal' => true] : [];
@@ -167,29 +202,33 @@ final class NiumCurrentBiometricKyc
         return [];
     }
 
-    private function newerEntityStatus(UserProviderAccount $account, string $externalId, string $referenceId, int $attemptAt): ?string
+    /** Current entity observations are independent of historical attempt updates. */
+    private function newerEntityStatus(UserProviderAccount $account, string $externalId, string $referenceId, int $attemptAt): ?array
     {
         $matches = collect((array) ($account->metadata['nium_entity_kyc_states'] ?? []))
             ->filter(fn (mixed $entity): bool => is_array($entity)
-                && strtolower((string) ($entity['entity_type'] ?? '')) === 'applicant'
-                && hash_equals($externalId, trim((string) ($entity['external_id'] ?? '')))
-                && hash_equals($referenceId, trim((string) ($entity['provider_reference_id'] ?? '')))
-                && strtolower((string) ($entity['kyc_mode'] ?? '')) === 'biometric_kyc'
-                && $this->time($entity['updated_at'] ?? null) > $attemptAt)
+                && ($entity['entity_type'] ?? null) === 'applicant'
+                && ($entity['external_id'] ?? null) === $externalId
+                && $this->time($entity['updated_at'] ?? null) >= $attemptAt)
             ->sortByDesc(fn (array $entity): int => $this->time($entity['updated_at'] ?? null))->values();
-
         if ($matches->isEmpty()) {
             return null;
         }
-
         $newestAt = $this->time($matches->first()['updated_at'] ?? null);
-        $newestStatuses = $matches
-            ->takeWhile(fn (array $entity): bool => $this->time($entity['updated_at'] ?? null) === $newestAt)
-            ->map(fn (array $entity): string => strtolower((string) ($entity['kyc_status'] ?? '')))
-            ->unique()
-            ->values();
+        $newest = $matches->takeWhile(fn (array $entity): bool => $this->time($entity['updated_at'] ?? null) === $newestAt);
+        $identities = $newest->map(fn (array $entity): array => [
+            $entity['kyc_status'] ?? '', $entity['kyc_mode'] ?? '', $entity['provider_reference_id'] ?? '',
+        ])->unique(null, true);
+        $entity = $newest->first();
+        $trusted = in_array($entity['source'] ?? null, [
+            'nium_v5_customer_get_response', 'nium_webhook_notification:customer_entity_kyc_status',
+        ], true);
+        $status = $identities->count() === 1 && $trusted
+            && ($entity['kyc_mode'] ?? null) === 'biometric_kyc'
+            && ($entity['provider_reference_id'] ?? null) === $referenceId
+                ? strtolower((string) ($entity['kyc_status'] ?? '')) : '';
 
-        return $newestStatuses->count() === 1 ? $newestStatuses->sole() : '';
+        return ['status' => $status, 'at' => $newestAt];
     }
 
     private function evidenceBody(?NiumApiExchangeEvidence $evidence): ?array
@@ -206,13 +245,19 @@ final class NiumCurrentBiometricKyc
         return is_array($body) && ! array_is_list($body) ? $body : null;
     }
 
-    private function logTargetsCustomer(ApiRequestLog $log, UserProviderAccount $account): bool
+    private function logTargetsCustomer(ApiRequestLog $log, UserProviderAccount $account, bool $verifyEvidence = true): bool
     {
         $path = (string) (parse_url((string) $log->request_url, PHP_URL_PATH) ?: $log->endpoint_path ?: '');
         $customer = preg_quote((string) $account->external_customer_id, '/');
 
-        return preg_match('/\/customer\/'.$customer.'(?:\/|$)/', $path) === 1
-            && $log->niumExchangeEvidence?->request_method === $log->request_method
+        $matchesPath = preg_match($log->request_method === 'GET'
+            ? '/\/customer\/'.$customer.'\/?$/'
+            : '/\/customer\/'.$customer.'\/submitKyc\/?$/', $path) === 1;
+        if (! $matchesPath || ! $verifyEvidence) {
+            return $matchesPath;
+        }
+
+        return $log->niumExchangeEvidence?->request_method === $log->request_method
             && hash_equals(
                 (string) $log->request_url,
                 (string) $log->niumExchangeEvidence?->request_url,
@@ -249,6 +294,7 @@ final class NiumCurrentBiometricKyc
     private function isValidUrl(mixed $url): bool
     {
         return is_string($url) && filter_var($url, FILTER_VALIDATE_URL) !== false
-            && strtolower((string) parse_url($url, PHP_URL_SCHEME)) === 'https';
+            && strtolower((string) parse_url($url, PHP_URL_SCHEME)) === 'https'
+            && parse_url($url, PHP_URL_USER) === null && parse_url($url, PHP_URL_PASS) === null;
     }
 }

@@ -1,6 +1,8 @@
 <?php
 
 return [
+    // Exact server-owned mode; invalid/missing values deny. Shared database mode must agree.
+    'production_admission_mode' => env('NIUM_DYNAMIC_PRODUCTION_ADMISSION_MODE', 'DISABLED'),
     // Independent of live HK SWIFT and its configuration. No flag creates financial evidence.
     'reconciliation_enabled' => (bool) env('NIUM_DYNAMIC_RECONCILIATION_ENABLED', false),
     'live_automatic_dispatch_authorized' => (bool) env('NIUM_DYNAMIC_LIVE_DISPATCH_AUTHORIZED', false),

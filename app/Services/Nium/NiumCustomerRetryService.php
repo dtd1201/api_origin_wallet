@@ -566,7 +566,10 @@ final class NiumCustomerRetryService
                 );
                 $lockedAccount = $lockedAccount->fresh();
                 $lockedSubmission->update(
-                    $this->authenticatedStateProjector->submissionUpdates($lockedAccount),
+                    $this->authenticatedStateProjector->submissionUpdates(
+                        $lockedAccount,
+                        (array) $lockedSubmission->metadata,
+                    ),
                 );
                 $after = $this->authenticatedStateProjector->auditState($lockedAccount);
 

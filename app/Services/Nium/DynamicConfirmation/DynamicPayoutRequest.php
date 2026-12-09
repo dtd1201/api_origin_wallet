@@ -14,6 +14,7 @@ final class DynamicPayoutRequest
 {
     public static function json(NiumDynamicIntent $intent, string $operationKey): string
     {
+        DynamicPayoutExecutionContract::assertHistoricalReader($intent);
         $s = $intent->confirmed_terms;
         $c = $s['context']['corridor'];
         $instruction = $s['remittance_instruction'] ?? [];

@@ -27,6 +27,22 @@ class NiumService
             ->postExactJson($path, $json, $user);
     }
 
+    /** Non-settling quote creation; retain the typed request's exact numeric token. */
+    public function postDynamicReferenceQuote(string $path,
+        \App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutQuoteRequest $quote,
+        User $user, string $reference, \Closure $beforeDispatch,
+        ?\App\Services\Nium\DynamicConfirmation\DynamicProductionAdmission $admission = null): Response
+    {
+        OwnerFirst::outside();
+        if (\App\Services\Nium\DynamicConfirmation\DynamicPayoutEnvironment::configured()->identity === 'production') {
+            if ($admission === null) throw new RuntimeException('dynamic_live_admission_denied');
+            $admission->assertQuote($quote, $user);
+        }
+        return $this->client('dynamic_payout_reference_quote', $reference,
+            beforeDispatch: $beforeDispatch, dynamicReferenceQuote: $quote, dynamicProductionAdmission: $admission)
+            ->postExactDynamicReferenceQuote($path, $user);
+    }
+
     public function __construct(
         private readonly NiumProviderAccountStateService $stateService,
     ) {}
@@ -38,10 +54,12 @@ class NiumService
         ?string $operation = null,
         ?string $externalReference = null,
         ?\Closure $beforeDispatch = null,
+        ?\App\Services\Nium\DynamicConfirmation\DynamicPreparationGetAttempt $preparationAttempt = null,
     ): Response
     {
         OwnerFirst::outside();
-        return $this->client($operation, $externalReference, beforeDispatch: $beforeDispatch)->get($path, $query, $user);
+        return $this->client($operation, $externalReference, beforeDispatch: $beforeDispatch,
+            preparationAttempt: $preparationAttempt)->get($path, $query, $user);
     }
 
     public function post(
@@ -249,6 +267,8 @@ class NiumService
         ?\App\Services\Nium\DynamicConfirmation\DynamicPayoutWireClaim $dynamicPayoutClaim = null,
         bool $readOnly = false,
         ?\App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutQuoteRequest $dynamicReferenceQuote = null,
+        ?\App\Services\Nium\DynamicConfirmation\DynamicProductionAdmission $dynamicProductionAdmission = null,
+        ?\App\Services\Nium\DynamicConfirmation\DynamicPreparationGetAttempt $preparationAttempt = null,
     ): ProviderHttpClient
     {
         $provider = $this->provider();
@@ -274,6 +294,8 @@ class NiumService
             dynamicPayoutClaim: $dynamicPayoutClaim,
             readOnlyVirtualAccountReconciliation: $readOnly,
             dynamicReferenceQuote: $dynamicReferenceQuote,
+            dynamicProductionAdmission: $dynamicProductionAdmission,
+            preparationAttempt: $preparationAttempt,
         );
     }
 

@@ -9,18 +9,18 @@ use App\Domain\Nium\DynamicMultiCurrency\Financial\FinalizedUsdPayoutPreparation
 use App\Models\Beneficiary;
 use RuntimeException;
 
-/** Contracted Nium fees allocated in customer consent; actual collection requires separate evidence. */
+/** New authorization fails closed; v4 pricing is retained for historical reconstruction only. */
 class DynamicPayoutFinancialAuthorization
 {
     public const VERSION = 'nium-contracted-local-usd-inclusive-v4';
     public const REFUSALS = ['dynamic_financial_scope_required', 'dynamic_pricing_corridor_unsupported',
-        'dynamic_financial_terms_changed'];
+        'dynamic_financial_terms_changed', ...\App\Services\Nium\FeeEvidence\DynamicFeeObservation::REFUSALS];
 
     public function unavailableReasons(?Beneficiary $beneficiary = null): array
     {
         if ($beneficiary === null) return ['dynamic_financial_scope_required'];
 
-        return $this->row($beneficiary) === null ? ['dynamic_pricing_corridor_unsupported'] : [];
+        return ['dynamic_fee_evidence_unavailable'];
     }
 
     public function assertAvailable(?Beneficiary $beneficiary = null): void
@@ -31,10 +31,11 @@ class DynamicPayoutFinancialAuthorization
         }
     }
 
+    /** Historical v4 reconstruction only. Does not call/assert new availability. */
     public function pricing(Beneficiary $beneficiary): array
     {
-        $this->assertAvailable($beneficiary);
         $row = $this->row($beneficiary);
+        if ($row === null) throw new RuntimeException('dynamic_pricing_corridor_unsupported');
         // All accepted rows share USD 20; refuse drift from the existing arithmetic.
         if ($row['fee'] !== FinalizedUsdPayoutPreparation::FEE_USD || $row['fee_currency'] !== 'USD') {
             throw new RuntimeException('dynamic_financial_terms_changed');

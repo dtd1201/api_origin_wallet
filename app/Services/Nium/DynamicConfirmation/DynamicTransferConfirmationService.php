@@ -175,6 +175,7 @@ final class DynamicTransferConfirmationService
     public function refreshForExecution(NiumDynamicIntent $intent): void
     {
         OwnerFirst::outside();
+        DynamicPayoutExecutionContract::assertHistoricalReader($intent);
         if (DB::transactionLevel() !== 0 || DB::connection()->getPdo()->inTransaction()) {
             throw new RuntimeException('dynamic_execution_refresh_requires_no_transaction');
         }
@@ -195,6 +196,7 @@ final class DynamicTransferConfirmationService
         return OwnerFirst::users([$authenticatedActor->id], function ($context) use ($authenticatedActor, $intentId): NiumDynamicIntent {
             $user = User::query()->lockForUpdate()->findOrFail($authenticatedActor->id);
             $intent = NiumDynamicIntent::query()->where('user_id', $user->id)->lockForUpdate()->findOrFail($intentId);
+            DynamicPayoutExecutionContract::assertHistoricalReader($intent);
             $reservation = NiumDynamicReservation::query()->where('intent_id', $intent->id)->lockForUpdate()->sole();
             $outbox = NiumDynamicPayoutOutbox::query()->where('intent_id', $intent->id)->lockForUpdate()->sole();
             if ($outbox->reservation_id !== $reservation->id || $outbox->terms_fingerprint !== $intent->terms_fingerprint
@@ -222,8 +224,10 @@ final class DynamicTransferConfirmationService
         }, 3);
     }
 
-    private function assertLocalEligibility(LockedPayoutRecords $r): void
+    /** Shared local admission; the caller must already own the authenticated financial transaction. */
+    public function assertLocalEligibility(LockedPayoutRecords $r): void
     {
+        OwnerFirst::current([$r->user->id]);
         if ($r->user->status !== 'active' || ! in_array($r->user->kyc_status, ['verified', 'approved'], true)
             || ! in_array(strtolower((string) $r->kyc->status), ['approved', 'verified'], true)
             || $r->provider->code !== 'nium' || $r->provider->status !== 'active'
@@ -444,6 +448,7 @@ final class DynamicTransferConfirmationService
     public function revalidateForExecution(NiumDynamicIntent $intent): void
     {
         OwnerFirst::current([$intent->user_id]);
+        DynamicPayoutExecutionContract::assertHistoricalReader($intent);
         if (DB::transactionLevel() < 1 || $this->evidence === null) {
             throw new RuntimeException('dynamic_authoritative_evidence_source_unavailable');
         }

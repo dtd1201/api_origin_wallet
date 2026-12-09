@@ -16,6 +16,11 @@ final class DynamicPayoutAccounting
     public function evaluate(NiumDynamicIntent $intent, NiumDynamicPayoutOutbox $outbox, array $batch): array
     {
         try {
+            DynamicPayoutExecutionContract::assertHistoricalReader($intent);
+        } catch (\RuntimeException) {
+            return ['state' => 'unavailable', 'reason' => 'dynamic_execution_financial_contract_unsupported'];
+        }
+        try {
             $result = $this->inspect($intent, $outbox, $batch);
             if ($result['state'] === 'exception' && ! isset($result['receipt'])) {
                 $reference = $result['provider_reference'] ?? $outbox->provider_reference;

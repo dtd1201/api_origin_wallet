@@ -14,7 +14,7 @@ final class ProcessNiumDynamicPayouts extends Command
 {
     protected $signature = 'nium:process-dynamic-payouts {--limit=50}';
 
-    protected $description = 'Process guarded dynamic outbox claims and bounded read-only financial reconciliation';
+    protected $description = 'Process guarded dynamic outbox claims and authenticated financial reconciliation';
 
     public function handle(DynamicPayoutDispatcher $dispatcher, DynamicPayoutReconciler $reconciler): int
     {
@@ -27,17 +27,21 @@ final class ProcessNiumDynamicPayouts extends Command
         }
         $limit = max(1, min(200, (int) $this->option('limit')));
         $failed = false;
-        foreach (NiumDynamicPayoutOutbox::query()->where(function ($q): void {
+        foreach (NiumDynamicPayoutOutbox::query()->supportedExecution()->where(function ($q): void {
             $q->where('state', 'claimed')->orWhere(function ($q): void {
                 $q->where('state', 'exception')->where('attempts', 0)->whereExists(function ($q): void {
                     $q->selectRaw('1')->from('nium_dynamic_reservations as r')
                         ->whereColumn('r.id', 'nium_dynamic_payout_outbox.reservation_id')->where('r.state', 'held');
                 });
             })->orWhere(function ($q): void {
-                $q->where('state', 'held')->where('attempts', 0)->whereExists(function ($q): void {
+                $q->whereIn('state', ['held', 'eligible'])->where('attempts', 0)->whereExists(function ($q): void {
                     $q->selectRaw('1')->from('nium_dynamic_intents as i')
                         ->whereColumn('i.id', 'nium_dynamic_payout_outbox.intent_id')
-                        ->where('i.quote_expires_at', '<=', now()->format('Y-m-d H:i:s.uP'));
+                        ->where(function ($deadline): void {
+                            $deadline->where('i.quote_expires_at', '<=', now()->format('Y-m-d H:i:s.uP'))
+                                ->orWhere(fn ($v2) => $v2->where('i.execution_contract_version', 2)
+                                    ->where('i.financial_valid_until', '<=', now()->format('Y-m-d H:i:s.uP')));
+                        });
                 });
             });
         })->orderBy('created_at')->limit($limit)->get() as $row) {
@@ -49,7 +53,7 @@ final class ProcessNiumDynamicPayouts extends Command
             }
         }
         if ($reconcile) {
-            foreach (NiumDynamicPayoutOutbox::query()->where('attempts', 1)
+            foreach (NiumDynamicPayoutOutbox::query()->supportedExecution()->where('attempts', 1)
                 // Query bindings use the connection's format, not the model's dateFormat.
                 ->where(function ($q): void {
                     $q->where('next_reconciliation_at', '<=', now()->format('Y-m-d H:i:s.uP'))
@@ -65,7 +69,7 @@ final class ProcessNiumDynamicPayouts extends Command
             }
         }
         if ($dispatch) {
-            foreach (NiumDynamicPayoutOutbox::query()->where('state', 'held')->orderBy('created_at')->limit($limit)->get() as $row) {
+            foreach (NiumDynamicPayoutOutbox::query()->supportedExecution()->whereIn('state', ['held', 'eligible'])->orderBy('created_at')->limit($limit)->get() as $row) {
                 try {
                     $dispatcher->dispatch($row->id);
                 } catch (Throwable) {

@@ -23,6 +23,11 @@ final class NiumDynamicIntent extends Model
 
     protected $hidden = ['confirmed_terms', 'consent_binding', 'admission_evidence'];
 
+    public function outbox(): \Illuminate\Database\Eloquent\Relations\HasOne
+    {
+        return $this->hasOne(NiumDynamicPayoutOutbox::class, 'intent_id');
+    }
+
     /** Permanent local uniqueness scope, shared by confirmation and reference-review checks. */
     public static function quoteConsumptionKey(int $providerId, string $environment, string $client,
         string $customer, string $quoteId): string
@@ -35,7 +40,8 @@ final class NiumDynamicIntent extends Model
         return [
             'confirmed_terms' => 'array', 'consent_binding' => 'array', 'admission_evidence' => 'array',
             'quote_expires_at' => 'immutable_datetime', 'consented_at' => 'immutable_datetime',
-            'total_debit' => 'decimal:8',
+            'total_debit' => 'decimal:8', 'execution_contract_version' => 'integer',
+            'financial_valid_until' => 'immutable_datetime',
         ];
     }
 

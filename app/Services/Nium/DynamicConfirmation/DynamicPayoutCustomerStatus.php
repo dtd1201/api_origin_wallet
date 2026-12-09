@@ -17,6 +17,9 @@ final class DynamicPayoutCustomerStatus
     public function project(NiumDynamicIntent $intent, NiumDynamicPayoutOutbox $outbox,
         NiumDynamicReservation $reservation): array
     {
+        if ((int) ($intent->execution_contract_version ?? 1) !== 1) {
+            throw new RuntimeException('dynamic_execution_financial_contract_unsupported');
+        }
         if ($outbox->intent_id !== $intent->id || $reservation->intent_id !== $intent->id
             || $outbox->reservation_id !== $reservation->id) {
             throw new RuntimeException('dynamic_status_binding_unverified');

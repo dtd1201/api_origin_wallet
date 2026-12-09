@@ -25,6 +25,8 @@ final class DynamicReservationLedger
         return app(OwnerFirstTransactions::class)->join($context, DB::connection(), [$intent->user_id], function () use ($intent, $wallet, $reservationId): LedgerEntry {
             $intent = NiumDynamicIntent::query()->lockForUpdate()->findOrFail($intent->id);
             OwnerFirst::current([$intent->user_id]);
+            $v2 = (int) $intent->execution_contract_version === 2;
+            if (! $v2) DynamicPayoutExecutionContract::assertHistoricalReader($intent);
 
             $wallet = Balance::query()->lockForUpdate()->findOrFail($wallet->id);
             if ((string) $wallet->id !== (string) $intent->balance_id
@@ -34,12 +36,23 @@ final class DynamicReservationLedger
                 throw new RuntimeException('dynamic_reservation_wallet_ownership_unverified');
             }
             $amount = self::storage((string) $intent->total_debit, true);
-            $reserved = BigDecimal::of(self::storage((string) $wallet->reserved_balance));
-            $available = $this->bookAvailable($wallet, $reserved);
-
-            if ($available->isLessThan($amount) || $this->providerAvailable($wallet)->minus($reserved)->isLessThan($amount)) {
-                throw new RuntimeException('dynamic_insufficient_available_funds');
+            $authorized = $v2 ? DynamicFinancialExecutionV2Contract::reservationDebit($intent)
+                : ($intent->confirmed_terms['financial_terms']['wallet_debit'] ?? null);
+            if (! is_array($authorized) || ($authorized['currency'] ?? null) !== $intent->source_currency
+                || ! is_string($authorized['amount'] ?? null)
+                || self::storage($authorized['amount'], true) !== $amount) {
+                throw new RuntimeException('dynamic_reservation_authorized_debit_unverified');
             }
+            // The owner lock serializes first and repeated calls. Reject before
+            // touching books, including a second hold before its reservation insert.
+            if (NiumDynamicReservation::query()->where('intent_id', $intent->id)->exists()
+                || LedgerEntry::query()->where('source_type', 'nium_dynamic_reservation')
+                    ->where(function ($query) use ($intent, $reservationId): void {
+                        $query->where('source_id', $reservationId)->orWhere('raw_data->intent_id', $intent->id);
+                    })->exists()) {
+                throw new RuntimeException('dynamic_reservation_already_exists');
+            }
+            [$reserved, $available] = $this->reservationFunds($wallet, $amount);
 
             $after = self::storage((string) $available->minus($amount));
             $newReserved = self::storage((string) $reserved->plus($amount));
@@ -47,9 +60,31 @@ final class DynamicReservationLedger
                 throw new RuntimeException('dynamic_wallet_reservation_not_persisted');
             }
 
+            $client = $v2 ? $intent->confirmed_terms['financial_authority']['terms']['scope']['client']
+                : $intent->confirmed_terms['context']['corridor']['client'];
+            \App\Services\Nium\NiumFundingReconciliation::start($wallet, $client, $intent->customer, (string) $intent->provider_account_id);
+
             return $this->entry($intent, $wallet, $reservationId, 'hold',
                 (string) BigDecimal::of($amount)->negated()->toScale(8), $after);
         });
+    }
+
+    /** Same accounting rules before intent creation; reserve rechecks before touching books. */
+    public function assertAvailableForReservation(Balance $wallet, string $amount): void
+    {
+        OwnerFirst::current([$wallet->user_id]);
+        $wallet = Balance::query()->lockForUpdate()->findOrFail($wallet->id);
+        $this->reservationFunds($wallet, self::storage($amount, true));
+    }
+
+    private function reservationFunds(Balance $wallet, string $amount): array
+    {
+        $reserved = BigDecimal::of(self::storage((string) $wallet->reserved_balance));
+        $available = $this->bookAvailable($wallet, $reserved);
+        if ($available->isLessThan($amount) || $this->providerAvailable($wallet)->minus($reserved)->isLessThan($amount)) {
+            throw new RuntimeException('dynamic_insufficient_available_funds');
+        }
+        return [$reserved, $available];
     }
 
     public function release(NiumDynamicIntent $intent, NiumDynamicReservation $reservation, Balance $wallet, ?OwnerLockContext $context = null): LedgerEntry
@@ -58,6 +93,7 @@ final class DynamicReservationLedger
         return app(OwnerFirstTransactions::class)->join($context, DB::connection(), [$intent->user_id], function () use ($intent, $reservation, $wallet): LedgerEntry {
             $intent = NiumDynamicIntent::query()->lockForUpdate()->findOrFail($intent->id);
             OwnerFirst::current([$intent->user_id]);
+            DynamicPayoutExecutionContract::assertHistoricalReader($intent);
             $current = NiumDynamicReservation::query()->lockForUpdate()->findOrFail($reservation->id);
             $reservation->setRawAttributes($current->getAttributes(), true);
 
@@ -123,6 +159,7 @@ final class DynamicReservationLedger
         app(OwnerFirstTransactions::class)->join($context, DB::connection(), [$intent->user_id], function () use ($intent, $reservation, $wallet): void {
             $intent = NiumDynamicIntent::query()->lockForUpdate()->findOrFail($intent->id);
             OwnerFirst::current([$intent->user_id]);
+            DynamicPayoutExecutionContract::assertHistoricalReader($intent);
             $current = NiumDynamicReservation::query()->lockForUpdate()->findOrFail($reservation->id);
             $reservation->setRawAttributes($current->getAttributes(), true);
 
@@ -223,7 +260,8 @@ final class DynamicReservationLedger
             // Historical consent without classification remains unknown; do not relabel it.
             'posted_at' => now(), 'raw_data' => ['intent_id' => $intent->id, 'terms_fingerprint' => $intent->terms_fingerprint,
                 'fee_classification' => $intent->confirmed_terms['finalized_usd_preparation']['fee_classification'] ?? null,
-                'origin_revenue_recognized' => false],
+                'origin_revenue_recognized' => false,
+                ...((int) $intent->execution_contract_version === 2 ? ['execution_contract_version' => 2] : [])],
         ]);
         if (! $entry->exists) {
             throw new RuntimeException('dynamic_reservation_ledger_entry_not_persisted');

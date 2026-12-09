@@ -16,12 +16,45 @@ final class NiumTransactionWriter
         // Serialize Nium transaction writes per provider, including inserts with no row to lock.
         // Existing provider/external-id uniqueness remains the final database constraint.
         DB::selectOne('SELECT pg_advisory_xact_lock(?, ?)', [1313428820, $provider->id], false);
+        $incomingMapping = ($values['raw_data']['dynamic_wallet_mapping']['version'] ?? null) === NiumDynamicWalletMapping::VERSION;
         $existing = Transaction::query()->where('provider_id', $provider->id)
             ->where('external_transaction_id', $externalId)->lockForUpdate()->first();
+        if ($incomingMapping) {
+            // An earlier sync may have selected an order/trace ID. Upgrade identity only when its
+            // persisted authCode proves the very same movement; never merge by order reference.
+            $aliases = Transaction::query()->where('provider_id', $provider->id)->where('user_id', $owner)
+                ->where('raw_data->auth_code', $externalId)->where('external_transaction_id', '!=', $externalId)
+                ->lockForUpdate()->get();
+            if ($aliases->count() > 1 || ($existing !== null && $aliases->isNotEmpty())) {
+                throw new RuntimeException('Dynamic movement identity is ambiguous.');
+            }
+            if ($aliases->isNotEmpty()) {
+                $alias = $aliases->sole();
+                $scope = $values['raw_data']['dynamic_wallet_mapping'];
+                if ($alias->transfer_id !== null || $alias->bank_account_id !== null
+                    || ($alias->raw_data['wallet_hash_id'] ?? null) !== $scope['wallet']
+                    || ($alias->raw_data['customer_hash_id'] ?? null) !== $scope['customer']) {
+                    throw new RuntimeException('Dynamic movement identity scope is unverified.');
+                }
+                $existing = $alias;
+                $existing->external_transaction_id = $externalId;
+            }
+        }
         if ($existing !== null && (string) $existing->user_id !== (string) $owner) {
             throw new RuntimeException('Nium transaction ownership conflict.');
         }
-        if ($existing !== null && in_array($existing->status, ['completed', 'failed', 'cancelled'], true)
+        if ($incomingMapping && $existing?->transfer_id !== null) {
+            throw new RuntimeException('Dynamic observation cannot replace a Legacy transaction.');
+        }
+        $protectedMapping = (($existing?->raw_data ?? [])['dynamic_wallet_mapping']['version'] ?? null) === NiumDynamicWalletMapping::VERSION;
+        if ($protectedMapping && ! $incomingMapping) {
+            // A legacy webhook may observe this ID, but cannot replace authenticated paired billing observations.
+            foreach (['amount', 'currency', 'direction', 'status', 'fee_amount', 'transaction_type', 'transfer_id', 'bank_account_id'] as $field) {
+                unset($values[$field]);
+            }
+            $values['raw_data'] = $existing->raw_data;
+        }
+        if (! $incomingMapping && $existing !== null && in_array($existing->status, ['completed', 'failed', 'cancelled'], true)
             && ($values['status'] ?? null) === 'pending') {
             $values['status'] = $existing->status;
         }
@@ -43,6 +76,14 @@ final class NiumTransactionWriter
         $record->fill([...$values, 'user_id' => $owner]);
         if (! $record->save()) throw new RuntimeException('Nium transaction was not persisted.');
         return $record;
+    }
+
+    public static function isDynamicRecord(Transaction $record): bool
+    {
+        if (isset($record->raw_data['dynamic_wallet_mapping'])) return true;
+        return \App\Models\NiumDynamicIntent::query()->where('execution_contract_version', 2)
+            ->where('user_id', $record->user_id)->where('provider_id', $record->provider_id)
+            ->whereHas('outbox', fn ($q) => $q->where('provider_reference', $record->external_transaction_id))->exists();
     }
 
     public function findTransfer(IntegrationProvider $provider, int $owner, array $references): ?Transfer

@@ -10,7 +10,8 @@ use DateTimeImmutable;
 use InvalidArgumentException;
 
 /**
- * AUTO-02C.49 business-rule preparation only, not provider financial evidence.
+ * Historical AUTO-02C.49 preparation, not provider financial evidence.
+ * D3.1 new Quote/Review must not use this documentary pricing calculation.
  * No remittance payload, FinancialTerms, confirmation, reservation or dispatch.
  * Net principal is a quote/instruction input. The contracted Nium transaction fee
  * is separate from observed settlement fees; collection and provider debit remain unverified.

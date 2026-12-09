@@ -227,6 +227,10 @@ final class NiumHkSubmitKycOneShotRunner
     {
         OwnerFirst::account(UserProviderAccount::query()->findOrFail(self::ACCOUNT_ID), function () use ($referenceId): void {
             $account = UserProviderAccount::query()->whereKey(self::ACCOUNT_ID)->lockForUpdate()->firstOrFail();
+            if ($referenceId === self::TARGETS[self::APPLICANT]['reference_id']) {
+                app(NiumHkApprovedKycMethod::class)->assertApplicantMode($account, 'biometric_kyc');
+                app(NiumHkSubmitKycService::class)->assertNoIndependentManualSubmission($account, 'applicant');
+            }
             $metadata = (array) $account->metadata;
             $key = 'ref_'.substr(hash('sha256', $referenceId), 0, 16);
 

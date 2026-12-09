@@ -9,7 +9,7 @@ use App\Domain\Nium\DynamicMultiCurrency\Financial\{Decimal, FeeAllocation, FeeP
 use App\Domain\Nium\DynamicMultiCurrency\Options\{BeneficiarySnapshot, CustomerAccountScope};
 use App\Domain\Nium\DynamicMultiCurrency\Registry\{EvidenceSource, RevocationStatus};
 use App\Models\{Balance, Beneficiary, NiumDynamicIntent, NiumDynamicPayoutQuote, User, UserProviderAccount};
-use App\Services\Nium\DynamicConfirmation\{DynamicPayoutEligibility, DynamicPayoutEnvironment, DynamicPayoutFinancialAuthorization, DynamicPayoutInstructionValidation, DynamicPayoutWalletSnapshot, DynamicRegisteredAccountEvidence};
+use App\Services\Nium\DynamicConfirmation\{DynamicPayoutEligibility, DynamicPayoutEnvironment, DynamicPayoutFinancialAuthorization, DynamicPayoutInstructionValidation, DynamicPayoutWalletSnapshot, DynamicRegisteredAccountEvidence, DynamicReceivingAccountBinding};
 use DateTimeImmutable;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Support\Facades\{Cache, Crypt};
@@ -32,6 +32,9 @@ final class NiumDynamicReviewService
         'dynamic_payout_amount_out_of_schema_bounds',
         'dynamic_payout_amount_modes_unverified',
         'dynamic_payout_schema_conditional_unsupported', 'dynamic_instruction_validation_endpoint_unverified',
+        'dynamic_client_corridors_unavailable', 'dynamic_client_corridor_response_contract_unavailable',
+        'dynamic_client_corridor_pagination_incomplete', 'dynamic_client_corridor_not_listed',
+        'dynamic_provider_account_binding_unavailable',
     ];
 
     public function __construct(private readonly NiumDynamicPayoutQuoteService $quotes,
@@ -47,9 +50,15 @@ final class NiumDynamicReviewService
         $discovery = $this->quotes->discovery($user, $beneficiary, $wallet);
         $binding = $discovery['binding'];
         $account = UserProviderAccount::query()->where('user_id', $user->id)->findOrFail($binding['provider_account_id']);
-        $registered = $this->registration->inspect($beneficiary, $account, $binding);
+        $registered = isset($binding['registration_log_id'])
+            ? $this->registration->inspect($beneficiary, $account, $binding)
+            : ['reason_codes' => $discovery['registration_reason_codes'], 'legal_entity' => null];
         $reasons = [...$registered['reason_codes'], ...($discovery['provider_listing']['status'] === 'LISTED'
-            ? [] : $discovery['provider_listing']['reason_codes'])];
+            ? [] : $discovery['provider_listing']['reason_codes']), ...$discovery['client_catalogue']['reason_codes']];
+        foreach ($discovery['provider_listing']['corridors'] as $tuple) {
+            if ($beneficiary->country_code === $tuple['destination_country'] && $beneficiary->currency === $tuple['destination_currency']
+                && $beneficiary->payout_method === $tuple['payout_method']) $reasons = [...$reasons, ...$tuple['reason_codes']];
+        }
         $options = null;
         if ($reasons === []) {
             try {
@@ -78,7 +87,32 @@ final class NiumDynamicReviewService
         $modes = $options['supported_amount_modes'] ?? [];
         if ($options !== null && $modes === []) $reasons[] = 'dynamic_payout_amount_modes_unverified';
 
-        return ['provider_listing' => $discovery['provider_listing'],
+        // Enumerate owned saved records, not inferred siblings of the selected recipient.
+        // Each candidate must be selected and independently verified before quoting.
+        $variants = Beneficiary::query()->where('user_id', $user->id)->where('provider_id', $beneficiary->provider_id)->get();
+        $corridors = [];
+        foreach ($discovery['provider_listing']['corridors'] as $tuple) {
+            $ids = DynamicReceivingAccountBinding::candidateIds($variants, $tuple, (string) $user->id, (string) $beneficiary->provider_id);
+            $selected = $beneficiary->country_code === $tuple['destination_country']
+                && $beneficiary->currency === $tuple['destination_currency'] && $beneficiary->payout_method === $tuple['payout_method'];
+            $pricing = $this->financial->unavailableReasons(new Beneficiary([
+                'country_code' => $tuple['destination_country'], 'currency' => $tuple['destination_currency'],
+                'payout_method' => $tuple['payout_method'],
+            ]));
+            $tupleReasons = [...$tuple['reason_codes'], ...$pricing,
+                ...($ids === [] ? ['dynamic_registered_receiving_account_required'] : []),
+                ...($selected ? $reasons : ['dynamic_receiving_account_selection_required'])];
+            $corridors[] = [...$tuple, 'receiving_account_ids' => $ids, 'selected' => $selected,
+                'status' => $selected && $reasons === [] ? 'QUOTE_REFERENCE_ONLY' : 'BLOCKED',
+                'eligible' => false, 'reason_codes' => self::discoveryReasons($tupleReasons)];
+        }
+
+        return ['provider_listing' => $discovery['provider_listing'], 'client_catalogue' => $discovery['client_catalogue'],
+            'discovered_corridors' => $corridors,
+            'receiving_account' => ['beneficiary_id' => $beneficiary->id, 'destination_country' => $beneficiary->country_code,
+                'destination_currency' => $beneficiary->currency, 'payout_method' => $beneficiary->payout_method,
+                'status' => $registered['reason_codes'] === [] ? 'VERIFIED' : 'UNAVAILABLE'],
+            'funding_binding' => ['provider_account_id' => $account->id, 'balance_id' => $wallet->id, 'source_currency' => 'USD'],
             'customer_entitlement' => $options === null ? 'UNAVAILABLE' : 'VERIFIED',
             'financial_authorization' => $financial === [] ? 'CUSTOMER_PRICING_AUTHORIZED' : 'UNAVAILABLE',
             'supported_amount_modes' => $reasons === [] ? $modes : [],
@@ -87,9 +121,27 @@ final class NiumDynamicReviewService
             'reason_codes' => array_values(array_unique($reasons))];
     }
 
+    /** Nested discovery projections must not expose exception text from provider transports. */
+    private static function discoveryReasons(array $reasons): array
+    {
+        $allowed = [...self::PROVIDER_REFUSALS, ...DynamicPayoutFinancialAuthorization::REFUSALS,
+            'dynamic_registered_receiving_account_required', 'dynamic_receiving_account_selection_required',
+            'dynamic_quote_registration_evidence_unavailable', 'dynamic_registered_account_payload_changed',
+            'dynamic_registered_account_customer_scope_unavailable', 'dynamic_same_currency_quote_contract_unverified',
+            'dynamic_provider_environment_unverified', 'dynamic_provider_scope_unverified',
+            'dynamic_production_quote_contract_unverified', 'dynamic_production_customer_corridors_contract_unverified',
+            'dynamic_production_payout_schema_contract_unverified', 'dynamic_production_wallet_contract_unverified',
+            'dynamic_production_validation_contract_unverified', 'dynamic_production_remittance_contract_unverified',
+            'dynamic_production_transactions_contract_unverified'];
+        return array_values(array_unique(array_map(static fn (string $reason): string =>
+            in_array($reason, $allowed, true) ? $reason : 'dynamic_discovery_verification_unavailable', $reasons)));
+    }
+
     public function prepare(User $user, Beneficiary $beneficiary, Balance $wallet,
         NiumDynamicPayoutQuote $quote, PayoutInstruction $instruction): array
     {
+        // Historical quotes and cached v5 terms must never seed a new consent.
+        $this->financial->assertAvailable($beneficiary);
         $this->quotes->refreshCustomerBinding($quote, $user, $beneficiary, $wallet);
         $this->quotes->assertCurrent($quote, $user, $beneficiary, $wallet);
         $operation = (string) Str::uuid();
@@ -170,7 +222,7 @@ final class NiumDynamicReviewService
     public function assemble(array $record, NiumDynamicPayoutQuote $stored): PayoutConfirmation
     {
         $beneficiary = Beneficiary::query()->findOrFail($record['beneficiary_id']);
-        $this->financial->assertAvailable($beneficiary);
+        $this->financial->pricing($beneficiary); // Read historical v4 terms; no new authorization.
         $projected = $this->quotes->project($stored);
         if (($record['version'] ?? null) !== 'nium-dynamic-review-v5'
             || ($record['customer_pricing'] ?? null) !== $projected['customer_pricing']

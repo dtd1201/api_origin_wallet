@@ -6,13 +6,41 @@ namespace App\Services\Nium\DynamicConfirmation;
 
 use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Models\IntegrationProvider;
+use App\Models\NiumDynamicIntent;
 use App\Models\NiumDynamicPayoutOutbox;
+use Illuminate\Http\Request;
 use RuntimeException;
 
 /** Called only inside the existing authenticated, deduplicated Nium webhook infrastructure. */
 final class DynamicPayoutWebhook
 {
     public function __construct(private readonly DynamicPayoutDispatcher $dispatcher) {}
+
+    /** Header identity is for delivery deduplication only, scoped to a known Dynamic V2 target. */
+    public function deliveryId(IntegrationProvider $provider, array $payload, array $resource, Request $request): ?string
+    {
+        if (config('nium_dynamic_payouts.reconciliation_enabled', false) !== true
+            && config('nium_dynamic_confirmation.automatic_dispatch_enabled', false) !== true) return null;
+        $header = $request->header('x-request-id');
+        if (! is_string($header) || trim($header) === '') return null;
+        $data = array_merge($payload, $resource);
+        $reference = $data['systemReferenceNumber'] ?? null;
+        if (! is_string($reference)) return null;
+        $targets = NiumDynamicPayoutOutbox::query()->join('nium_dynamic_intents as i', 'i.id', '=', 'nium_dynamic_payout_outbox.intent_id')
+            ->where('i.provider_id', $provider->id)->where('i.execution_contract_version', 2)->where('attempts', 1)
+            ->where('provider_reference', $reference)->select('nium_dynamic_payout_outbox.*')->limit(2)->get();
+        if ($targets->count() !== 1) return null;
+        $outbox = $targets->sole();
+        $intent = NiumDynamicIntent::query()->findOrFail($outbox->intent_id);
+        $scope = DynamicFinancialExecutionV2Request::scope($intent);
+        if (($data['clientHashId'] ?? null) !== $scope['client'] || ($data['customerHashId'] ?? null) !== $scope['customer']
+            || ($data['walletHashId'] ?? null) !== $scope['wallet']
+            || (isset($data['externalId']) && $data['externalId'] !== $outbox->operation_key)) return null;
+        if (strlen($header) > 255 || trim($header) !== $header || preg_match('/[\x00-\x1F\x7F]/', $header)) {
+            throw new RuntimeException('dynamic_webhook_event_identity_invalid');
+        }
+        return $header;
+    }
 
     public function observe(IntegrationProvider $provider, array $payload, array $resource): bool
     {
@@ -23,17 +51,20 @@ final class DynamicPayoutWebhook
         $data = array_merge($payload, $resource);
         $reference = $data['systemReferenceNumber'] ?? $data['system_reference_number'] ?? $data['authCode'] ?? null;
         $external = $data['externalId'] ?? null;
-        if (! is_string($reference) && ! is_string($external)) {
+        // externalId is provider text; only UUID-compatible values can query the internal UUID key.
+        // Keep $external untouched for the locked ownership/correlation checks.
+        $lookupOperationKey = \Illuminate\Support\Str::isUuid($external) ? $external : null;
+        if (! is_string($reference) && $lookupOperationKey === null) {
             return false;
         }
         $ids = NiumDynamicPayoutOutbox::query()->join('nium_dynamic_intents as i', 'i.id', '=', 'nium_dynamic_payout_outbox.intent_id')
             ->where('i.provider_id', $provider->id)->where('attempts', 1)
-            ->where(function ($q) use ($reference, $external): void {
+            ->where(function ($q) use ($reference, $lookupOperationKey): void {
                 if (is_string($reference)) {
                     $q->where('provider_reference', $reference);
                 }
-                if (is_string($external)) {
-                    $q->orWhere('operation_key', $external);
+                if ($lookupOperationKey !== null) {
+                    $q->orWhere('operation_key', $lookupOperationKey);
                 }
             })->select('nium_dynamic_payout_outbox.id')->get();
         if ($ids->isEmpty()) {
@@ -41,6 +72,11 @@ final class DynamicPayoutWebhook
         }
         if ($ids->count() !== 1) {
             throw new RuntimeException('dynamic_webhook_reference_conflict');
+        }
+        if ($this->dispatcher->isV2($ids->sole()->id)) {
+            $this->dispatcher->observeV2Webhook($ids->sole()->id, $data,
+                is_string($reference) ? $reference : null, is_string($external) ? $external : null);
+            return true;
         }
         $this->dispatcher->locked($ids->sole()->id, function ($intent, $outbox) use ($data, $reference, $external): void {
             OwnerFirst::current([$intent->user_id]);

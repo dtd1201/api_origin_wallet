@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Api\User;
 
 use App\Domain\Nium\DynamicMultiCurrency\Financial\Decimal;
-use App\Domain\Nium\DynamicMultiCurrency\Financial\FinalizedUsdPayoutPreparation;
 use App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutAmountMode;
 use App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutInstruction;
 use App\Http\Controllers\Controller;
@@ -53,7 +52,8 @@ final class NiumDynamicPayoutController extends Controller
         private readonly NiumDynamicReviewService $reviews,
         private readonly DynamicPayoutFinancialAuthorization $financial) {}
 
-    public function options(Request $request, User $user): JsonResponse
+    public function options(Request $request, User $user,
+        \App\Services\Nium\DynamicConfirmation\DynamicFinancialPreparationService $preparation): JsonResponse
     {
         $this->assertActor($request, $user);
         $input = $this->input($request, ['beneficiary_id' => ['required', 'integer', 'min:1']]);
@@ -82,12 +82,29 @@ final class NiumDynamicPayoutController extends Controller
         // Preserve the first-refusal response while retaining every availability gap below.
         $dynamicReasons = array_slice($quoteAvailability['reason_codes'], 0, 1);
         $available = $quoteAvailability['status'] === 'QUOTE_REFERENCE_ONLY' && $dynamicReasons === [];
-        return $this->json(['beneficiary' => [
+        try {
+            // Project after existing discovery so any newly retained schema is visible immediately.
+            $preparationOptions = $preparation->options($user, $beneficiary);
+        } catch (Throwable) {
+            // Diagnostics never expose account identifiers or exception text on a local refusal.
+            $preparationOptions = ['contract_version' => $preparation::VERSION, 'status' => 'UNAVAILABLE',
+                'financial_authority' => 'UNVERIFIED', 'confirmable' => false, 'dispatch' => 'DENIED',
+                'currency_scales' => [], 'supported_amount_modes' => [],
+                'reason_codes' => ['dynamic_financial_preparation_unavailable']];
+        }
+        try { $verified = app(\App\Services\Nium\DynamicConfirmation\DynamicVerifiedPaymentApplication::class)->options($user, $beneficiary); }
+        catch (Throwable) { $verified = null; }
+        return $this->json(['verified_preparation' => $verified, 'beneficiary' => [
             'id' => $beneficiary->id, 'name' => $beneficiary->company_name ?: $beneficiary->full_name,
             'country_code' => $beneficiary->country_code, 'currency' => $beneficiary->currency,
-        ], 'status' => $available ? 'QUOTE_REFERENCE_ONLY' : 'UNAVAILABLE', 'dynamic_available' => $available, 'source_currency' => 'USD',
+        ], 'financial_preparation' => $preparationOptions,
+            'status' => $available ? 'QUOTE_REFERENCE_ONLY' : 'UNAVAILABLE', 'dynamic_available' => $available, 'source_currency' => 'USD',
             'payout_rail' => $beneficiary->payout_method,
             'provider_listing' => $availability['provider_listing'] ?? null,
+            'client_catalogue' => $availability['client_catalogue'] ?? null,
+            'discovered_corridors' => $availability['discovered_corridors'] ?? [],
+            'receiving_account' => $availability['receiving_account'] ?? null,
+            'funding_binding' => $availability['funding_binding'] ?? null,
             'customer_entitlement' => $availability['customer_entitlement'] ?? 'UNAVAILABLE',
             'financial_authorization' => $availability['financial_authorization'] ?? 'UNAVAILABLE',
             'executable_amount_modes' => [], 'requires_instruction_validation' => true,
@@ -117,12 +134,11 @@ final class NiumDynamicPayoutController extends Controller
             throw ValidationException::withMessages(['destination_currency' => 'The selected beneficiary uses a different currency.']);
         }
         $amount = new Decimal($input['entered_amount']);
-        if ($amount->isZero() || ($input['amount_mode'] === 'SOURCE_AMOUNT'
-            && BigDecimal::of($amount->value)->isLessThanOrEqualTo(FinalizedUsdPayoutPreparation::FEE_USD))) {
-            throw ValidationException::withMessages(['entered_amount' => 'Enter a positive receive amount or a USD send amount greater than the included fee.']);
+        if ($amount->isZero()) {
+            throw ValidationException::withMessages(['entered_amount' => 'Enter a positive amount.']);
         }
         $diagnostics = new NiumDynamicQuoteDiagnostics;
-        [$reasons, $wallet] = $this->candidate($user, $beneficiary);
+        [$reasons, $wallet] = $this->candidate($user, $beneficiary, requireFinancial: false);
         if ($reasons !== []) {
             $diagnostics->refusal($reasons[0]);
             return $this->unavailable($reasons);
@@ -259,7 +275,7 @@ final class NiumDynamicPayoutController extends Controller
                 'dynamic_production_remittance_contract_unverified', 'dynamic_production_transactions_contract_unverified'], true)) {
                 return $this->unavailable([$reason]);
             }
-            $disabled = ['dynamic_durable_confirmation_disabled', 'dynamic_automatic_dispatch_disabled',
+            $disabled = ['dynamic_payout_submission_disabled', 'dynamic_durable_confirmation_disabled', 'dynamic_automatic_dispatch_disabled',
                 'dynamic_live_dispatch_requires_operator_authorization', 'dynamic_dispatch_requires_reconciliation'];
             if (in_array($reason, $disabled, true)) {
                 return $this->unavailable(['dynamic_payout_submission_disabled']);
@@ -313,13 +329,12 @@ final class NiumDynamicPayoutController extends Controller
 
     private function project(NiumDynamicIntent $intent): array
     {
-        return $this->status->project($intent,
-            NiumDynamicPayoutOutbox::query()->where('intent_id', $intent->id)->sole(),
-            NiumDynamicReservation::query()->where('intent_id', $intent->id)->sole());
+        return app(\App\Services\Nium\DynamicConfirmation\DynamicPaymentReadService::class)->customer(
+            User::query()->findOrFail($intent->user_id), $intent->id);
     }
 
     /** Local screening only. Passing this never supplies corridor or financial admission evidence. */
-    private function candidate(User $user, Beneficiary $beneficiary, bool $discovery = false): array
+    private function candidate(User $user, Beneficiary $beneficiary, bool $discovery = false, bool $requireFinancial = true): array
     {
         if (config('nium_dynamic_quotes.quote_contract_enabled', false) !== true) {
             return [['dynamic_quote_contract_disabled'], null];
@@ -327,7 +342,7 @@ final class NiumDynamicPayoutController extends Controller
         if ($user->status !== 'active' || ! in_array($user->kyc_status, ['approved', 'verified'], true)
             || $beneficiary->provider?->code !== 'nium' || $beneficiary->provider?->status !== 'active'
             || ! in_array($beneficiary->status, ['active', 'approved', 'verified'], true)
-            || ! is_string($beneficiary->external_beneficiary_id) || $beneficiary->external_beneficiary_id === '') {
+            || (! $discovery && (! is_string($beneficiary->external_beneficiary_id) || $beneficiary->external_beneficiary_id === ''))) {
             return [['dynamic_beneficiary_or_customer_ineligible'], null];
         }
         if (preg_match('/^[A-Z][A-Z0-9_]*$/D', (string) $beneficiary->payout_method) !== 1) {
@@ -336,18 +351,23 @@ final class NiumDynamicPayoutController extends Controller
         if (! $discovery && $beneficiary->currency === 'USD') {
             return [['dynamic_same_currency_quote_contract_unverified'], null];
         }
-        if (! $discovery && ($financial = $this->financial->unavailableReasons($beneficiary)) !== []) {
+        if (! $discovery && $requireFinancial && ($financial = $this->financial->unavailableReasons($beneficiary)) !== []) {
             return [$financial, null];
         }
-        try {
-            $account = $this->accounts->assertEligible($user);
-        } catch (Throwable) {
-            return [['dynamic_provider_account_ineligible'], null];
-        }
         $wallets = Balance::query()->where('user_id', $user->id)->where('provider_id', $beneficiary->provider_id)
-            ->where('currency', 'USD')->where('external_account_id', $account->external_account_id)->limit(2)->get();
-        if ((string) $account->provider_id !== (string) $beneficiary->provider_id || $wallets->count() !== 1) {
+            ->where('currency', 'USD')->limit(2)->get();
+        if ($wallets->count() !== 1) {
             return [['dynamic_usd_wallet_unavailable'], null];
+        }
+        try {
+            $this->accounts->assertEligibleForWallet($user, $wallets->sole());
+        } catch (\RuntimeException $exception) {
+            // Only the resolver's explicit refusals are business outcomes. Preserve database/programming failures.
+            if ($exception::class !== \RuntimeException::class
+                || ! in_array($exception->getMessage(), ['dynamic_usd_wallet_unavailable', 'dynamic_provider_account_ineligible'], true)) {
+                throw $exception;
+            }
+            return [[$exception->getMessage()], null];
         }
 
         return [[], $wallets->sole()];
@@ -391,7 +411,7 @@ final class NiumDynamicPayoutController extends Controller
         }
         $reason = $exception->getMessage();
 
-        if (in_array($reason, ['dynamic_durable_confirmation_disabled', 'dynamic_automatic_dispatch_disabled',
+        if (in_array($reason, ['dynamic_payout_submission_disabled', 'dynamic_durable_confirmation_disabled', 'dynamic_automatic_dispatch_disabled',
             'dynamic_live_dispatch_requires_operator_authorization', 'dynamic_dispatch_requires_reconciliation'], true)) {
             return 'dynamic_payout_submission_disabled';
         }
@@ -413,6 +433,7 @@ final class NiumDynamicPayoutController extends Controller
             'dynamic_quote_binding_changed', 'dynamic_quote_expired', 'dynamic_quote_already_consumed', 'dynamic_insufficient_available_funds',
             'dynamic_quote_wallet_balance_unavailable', 'dynamic_quote_environment_unverified',
             'dynamic_quote_endpoint_unverified', 'dynamic_quote_local_eligibility_changed',
+            'dynamic_usd_wallet_unavailable', 'dynamic_provider_account_ineligible',
             'dynamic_same_currency_quote_contract_unverified'], true)
             || in_array($reason, ['dynamic_payment_purpose_unsupported', 'dynamic_wallet_has_unresolved_payout',
                 'dynamic_wallet_authenticated_snapshot_unavailable',

@@ -16,6 +16,52 @@ class LedgerService
 {
     private const SCALE = 8;
 
+    /** Server-verified Nium funding only; caller holds the owner/account locks. */
+    public function creditNiumFunding(Balance $balance, array $movement, array $provenance): LedgerEntry
+    {
+        OwnerFirst::current([$balance->user_id]);
+        return OwnerFirst::users([$balance->user_id], function () use ($balance, $movement, $provenance): LedgerEntry {
+            if (! $this->enabled()) throw new RuntimeException('nium_funding_ledger_disabled');
+            $balance = Balance::query()->lockForUpdate()->findOrFail($balance->id);
+            if ((string) $balance->user_id !== $movement['owner_id']
+                || (string) $balance->provider_id !== $movement['provider_id']
+                || $balance->external_account_id !== $movement['wallet'] || $balance->currency !== $movement['currency']) {
+                throw new RuntimeException('nium_funding_wallet_binding_changed');
+            }
+            $hash = \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::hash($movement);
+            $reference = 'nium-funding:'.hash('sha256', implode("\0", [
+                $movement['provider_id'], $movement['customer'], $movement['wallet'], $movement['id'],
+            ]));
+            $amount = \App\Services\Nium\DynamicConfirmation\DynamicReservationLedger::storage($movement['amount'], true);
+            $prior = LedgerEntry::query()->where('reference', $reference)->lockForUpdate()->first();
+            if ($prior !== null) {
+                if ((string) $prior->balance_id !== (string) $balance->id || (string) $prior->user_id !== $movement['owner_id']
+                    || (string) $prior->provider_id !== $movement['provider_id'] || $prior->currency !== $movement['currency']
+                    || $prior->source_type !== 'nium_funding' || $prior->source_id !== $movement['id']
+                    || $prior->entry_type !== 'credit' || $prior->status !== 'posted' || $prior->amount !== $amount
+                    || ($prior->raw_data['movement_sha256'] ?? null) !== $hash) {
+                    throw new RuntimeException('nium_funding_movement_replay_conflict');
+                }
+                return $prior;
+            }
+            $this->assertBooks($balance);
+            $ledger = \App\Services\Nium\DynamicConfirmation\DynamicReservationLedger::storage($this->add($balance->ledger_balance, $amount));
+            $available = \App\Services\Nium\DynamicConfirmation\DynamicReservationLedger::storage($this->add($balance->available_balance, $amount));
+            if (! $balance->update(['ledger_balance' => $ledger, 'available_balance' => $available])) {
+                throw new RuntimeException('nium_funding_books_not_persisted');
+            }
+            $entry = LedgerEntry::query()->create([
+                'balance_id' => $balance->id, 'user_id' => $balance->user_id, 'provider_id' => $balance->provider_id,
+                'reference' => $reference, 'entry_type' => 'credit', 'status' => 'posted', 'currency' => $balance->currency,
+                'amount' => $amount, 'balance_after' => $ledger, 'source_type' => 'nium_funding', 'source_id' => $movement['id'],
+                'description' => 'Authenticated Nium wallet funding.', 'posted_at' => now(),
+                'raw_data' => ['movement' => $movement, 'movement_sha256' => $hash, 'provenance' => $provenance],
+            ]);
+            if (! $entry->exists) throw new RuntimeException('nium_funding_credit_not_persisted');
+            return $entry;
+        });
+    }
+
     public function reserveTransfer(Transfer $transfer): ?LedgerEntry
     {
         if (! $this->enabled()) {

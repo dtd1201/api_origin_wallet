@@ -58,11 +58,19 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
         if (NiumVirtualAccountWebhookContract::isAssignmentEvent($payload)) {
             NiumVirtualAccountWebhookContract::validateDeliveryIdentity($payload);
         }
-        $eventId = $this->eventId($payload, $request, $isCustomerLifecycle);
+        $resource = $this->resourcePayload($payload);
+        // Nium documents x-request-id as stable on redelivery. Restrict the
+        // precedence change to known Dynamic V2 events; other workflows retain theirs.
+        $dynamicDeliveryId = null;
+        if (! $isCustomerLifecycle && (config('nium_dynamic_payouts.reconciliation_enabled', false) === true
+            || config('nium_dynamic_confirmation.automatic_dispatch_enabled', false) === true)) {
+            $dynamicDeliveryId = app(\App\Services\Nium\DynamicConfirmation\DynamicPayoutWebhook::class)
+                ->deliveryId($provider, $payload, $resource, $request);
+        }
+        $eventId = $dynamicDeliveryId ?? $this->eventId($payload, $request, $isCustomerLifecycle);
         $eventType = $isCustomerLifecycle
             ? $template
             : $this->eventType($payload);
-        $resource = $this->resourcePayload($payload);
         $vaEvidence = NiumVirtualAccountWebhookContract::isAssignmentEvent($payload)
             ? NiumVirtualAccountWebhookContract::capture($provider, $request, $eventId, $eventType) : null;
 
@@ -222,6 +230,7 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
 
         if ($template === 'CARD_WALLET_FUNDING_WEBHOOK') {
             $this->processFundingWebhook($provider, $payload);
+            $this->reconcileFundingNotification($provider, $payload);
 
             return;
         }
@@ -233,7 +242,7 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
         }
 
         if ($this->providerAccountStateService->isCustomerLifecycleTemplate($template)) {
-            $this->processCustomerLifecyclePayload($provider, $payload, $request);
+            $this->processCustomerLifecyclePayload($provider, $payload, $request, $event);
 
             return;
         }
@@ -366,6 +375,27 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
 
     }
 
+    private function reconcileFundingNotification(IntegrationProvider $provider, array $payload): void
+    {
+        OwnerFirst::outside();
+        // Notifications contain a wallet total, not a financial movement receipt.
+        // Reuse authenticated GET ingestion after the observation transaction has committed.
+        $accounts = UserProviderAccount::query()->where('provider_id', $provider->id)
+            ->where('external_account_id', $payload['walletHashId'] ?? null)
+            ->when(array_key_exists('customerHashId', $payload), fn ($q) => $q->where('external_customer_id', $payload['customerHashId']))
+            ->limit(2)->get();
+        if ($accounts->count() !== 1) return;
+        $account = $accounts->sole();
+        $dynamic = Balance::query()->where('user_id', $account->user_id)->where('provider_id', $provider->id)
+            ->where('external_account_id', $account->external_account_id)
+            ->whereHas('ledgerEntries', fn ($q) => $q->where('source_type', 'nium_dynamic_reservation'))->exists();
+        if (! $dynamic) return;
+        if (isset($payload['clientHashId']) && $payload['clientHashId'] !== config('services.nium.client_id')) {
+            throw new RuntimeException('nium_funding_notification_scope_conflict');
+        }
+        app(NiumDataSyncService::class)->syncTransactions($provider, $account->user);
+    }
+
     private function processFundingWebhook(IntegrationProvider $provider, array $payload): void
     {
         $walletHashId = trim((string) ($payload['walletHashId'] ?? ''));
@@ -446,19 +476,23 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
         IntegrationProvider $provider,
         array $payload,
         ?Request $request,
+        ?WebhookEvent $event,
     ): void {
+        if ($request === null || strtolower((string) $provider->code) !== 'nium') {
+            throw new RuntimeException('Nium customer lifecycle authentication context is missing.');
+        }
+        $this->verifyCustomerLifecycleEnvelope($payload, $request);
         $providerAccount = $this->findCustomerProviderAccount($provider, $payload);
 
         if ($providerAccount === null) {
             throw new RuntimeException('Nium customer webhook could not be mapped to an existing onboarding account.');
         }
         $source = 'nium_webhook_notification:'.strtolower((string) $payload['template']);
-        if (strtoupper((string) $payload['template']) === 'CUSTOMER_ENTITY_KYC_STATUS') {
-            app(NiumHkSubmitKycService::class)->reconcileEntityWebhook(
-                new WebhookEvent(['provider_id' => $provider->id, 'external_resource_id' => $payload['customerHashId'] ?? null, 'payload' => $payload]),
-            );
-        }
         $this->assertNotificationIdentifiersMatch($providerAccount, $payload, $source, $request);
+        $isEntity = strtoupper((string) $payload['template']) === 'CUSTOMER_ENTITY_KYC_STATUS';
+        if ($isEntity) {
+            app(NiumHkSubmitKycService::class)->assertEntityWebhookIdentity($providerAccount, $payload);
+        }
         $providerAccount = $this->providerAccountStateService->applyRestrictiveNotification(
             $providerAccount,
             $payload,
@@ -484,6 +518,12 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
                 $payload,
                 $source,
             );
+            if ($isEntity) {
+                if ($event === null) {
+                    throw new RuntimeException('Nium entity webhook receipt is missing.');
+                }
+                app(NiumHkSubmitKycService::class)->reconcileEntityWebhook($event, $providerAccount);
+            }
             $providerAccount = $providerAccount->fresh();
             $rfiEvidence = $this->rfiWorkflowService->requiresAuthoritativeRfiFetch($providerAccount)
                 ? $this->corporateRfiService->fetch($providerAccount)
@@ -702,7 +742,8 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
     private function findCustomerProviderAccount(IntegrationProvider $provider, array $payload): ?UserProviderAccount
     {
         $customerHashId = $payload['customerHashId'] ?? null;
-        $externalReference = $payload['externalId'] ?? null;
+        $isEntity = strtoupper((string) ($payload['template'] ?? '')) === 'CUSTOMER_ENTITY_KYC_STATUS';
+        $externalReference = $isEntity ? null : ($payload['externalId'] ?? null);
 
         if (! filled($customerHashId) && ! filled($externalReference)) {
             return null;
@@ -725,6 +766,12 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
 
         if ($byCustomer !== null && $byExternalReference !== null && $byCustomer->id !== $byExternalReference->id) {
             throw new RuntimeException('Nium customer webhook identifiers map to different provider accounts.');
+        }
+
+        if ($isEntity && (! is_string($customerHashId) || $customerHashId === ''
+            || UserProviderAccount::query()->where('provider_id', $provider->id)
+                ->where('external_customer_id', $customerHashId)->count() !== 1)) {
+            throw new RuntimeException('Nium entity webhook customer mapping is ambiguous or incomplete.');
         }
 
         return $byCustomer ?? $byExternalReference;

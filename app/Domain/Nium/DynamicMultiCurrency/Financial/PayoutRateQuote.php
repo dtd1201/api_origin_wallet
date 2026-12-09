@@ -103,6 +103,16 @@ final readonly class PayoutRateQuote
             throw new InvalidArgumentException('payout_quote_input_mismatch');
         }
 
-        return ['id' => $id, 'expiresAt' => $date, ...$numbers];
+        $providerValues = [];
+        foreach (['sourceAmount', 'destinationAmount', 'netExchangeRate', 'exchangeRate', 'markupRate',
+            'clientMarkupRate', 'destinationMarkupAmount'] as $field) {
+            if (! array_key_exists($field, $data)) continue;
+            if (! is_string($data[$field]) || strlen($data[$field]) > 64) {
+                throw new InvalidArgumentException('payout_quote_amounts_unavailable');
+            }
+            new Decimal($data[$field]); // Validate, but preserve the original decimal token.
+            $providerValues[$field] = $data[$field];
+        }
+        return ['id' => $id, 'expiresAt' => $date, ...$numbers, 'providerValues' => $providerValues];
     }
 }

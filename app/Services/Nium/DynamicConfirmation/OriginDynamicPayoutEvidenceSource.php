@@ -89,6 +89,12 @@ final class OriginDynamicPayoutEvidenceSource implements DynamicPayoutEvidenceSo
             throw new RuntimeException('dynamic_local_identity_unverified');
         }
 
+        // D3.1 supplies no executable fee/accounting contract. An old cached
+        // review cannot admit a new intent, even when operator flags are on.
+        // Existing intents retain their original recovery/revalidation path.
+        if ($records->consumingIntent === null) {
+            throw new RuntimeException('dynamic_payout_submission_disabled');
+        }
         $review = $records->acceptedFingerprint === null ? null : $this->reviews->load($records->acceptedFingerprint);
         if ($review !== null) {
             if ($review['owner'] !== (string) $records->user->id

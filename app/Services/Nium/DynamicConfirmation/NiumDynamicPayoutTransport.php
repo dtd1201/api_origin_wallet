@@ -30,6 +30,22 @@ final class NiumDynamicPayoutTransport implements DynamicPayoutTransport
             $reference = null;
         }
 
+        if ((int) $intent->execution_contract_version === 2) {
+            $scope = DynamicFinancialExecutionV2Request::scope($intent);
+            // Correlation comes from the authenticated exact request/response exchange, never HTTP status alone.
+            $correlated = true;
+            foreach (['clientHashId' => $scope['client'], 'customerHashId' => $scope['customer'],
+                'walletHashId' => $scope['wallet'], 'externalId' => $outbox->operation_key] as $field => $expected) {
+                if (array_key_exists($field, $body) && $body[$field] !== $expected) {
+                    $correlated = false;
+                }
+            }
+            return ['http_status' => $response->status(), 'provider_reference' => $reference,
+                'operation_key' => $outbox->operation_key, 'request_sha256' => $outbox->request_sha256,
+                'scope' => $scope, 'response_sha256' => hash('sha256', $response->body()),
+                'correlation_valid' => $correlated,
+                'reason' => $correlated ? null : 'dynamic_v2_provider_response_correlation_mismatch'];
+        }
         return ['http_status' => $response->status(), 'provider_reference' => $reference];
     }
 
@@ -90,7 +106,8 @@ final class NiumDynamicPayoutTransport implements DynamicPayoutTransport
                     throw new RuntimeException('dynamic_transaction_snapshot_incomplete');
                 }
 
-                return ['records' => array_values($rows), 'response_sha256' => $hashes,
+                return [...((int) $intent->execution_contract_version === 2 ? ['complete' => true] : []),
+                    'records' => array_values($rows), 'response_sha256' => $hashes,
                     'observed_at' => now('UTC')->toISOString()];
             }
         }
@@ -100,6 +117,20 @@ final class NiumDynamicPayoutTransport implements DynamicPayoutTransport
     private function assertScope(NiumDynamicIntent $intent): void
     {
         OwnerFirst::outside();
+        if ((int) $intent->execution_contract_version === 2) {
+            $s = DynamicFinancialExecutionV2Request::scope($intent);
+            DynamicPayoutEnvironment::configured()->assertBinding($s['provider_origin'], $s['environment']);
+            $account = \App\Models\UserProviderAccount::query()->findOrFail($intent->provider_account_id);
+            $wallet = \App\Models\Balance::query()->findOrFail($intent->balance_id);
+            $provider = IntegrationProvider::query()->findOrFail($intent->provider_id);
+            if ($provider->code !== 'nium' || $provider->status !== 'active' || $s['client'] !== $this->nium->clientId()
+                || (int) $account->user_id !== (int) $intent->user_id || (int) $wallet->user_id !== (int) $intent->user_id
+                || (int) $account->provider_id !== (int) $intent->provider_id || (int) $wallet->provider_id !== (int) $intent->provider_id
+                || $account->external_customer_id !== $s['customer'] || $wallet->external_account_id !== $s['wallet']
+                || $account->external_account_id !== $s['wallet']) throw new RuntimeException('dynamic_provider_scope_unverified');
+            return; // Recovery checks immutable scope, not expired quote/financial admission.
+        }
+        DynamicPayoutExecutionContract::assertHistoricalReader($intent);
         $c = $intent->confirmed_terms['context']['corridor'];
         $environment = DynamicPayoutEnvironment::configured();
         $provider = IntegrationProvider::query()->findOrFail($intent->provider_id);

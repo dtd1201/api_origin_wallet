@@ -44,6 +44,8 @@ class ProviderHttpClient implements ProviderClient
         private readonly ?\Closure $beforeDispatch = null,
         private readonly ?\App\Services\Nium\DynamicConfirmation\DynamicPayoutWireClaim $dynamicPayoutClaim = null,
         private readonly ?\App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutQuoteRequest $dynamicReferenceQuote = null,
+        private readonly ?\App\Services\Nium\DynamicConfirmation\DynamicProductionAdmission $dynamicProductionAdmission = null,
+        private readonly ?\App\Services\Nium\DynamicConfirmation\DynamicPreparationGetAttempt $preparationAttempt = null,
     ) {}
 
     public function get(string $path, array $query = [], ?User $user = null, ?int $relatedTransferId = null): Response
@@ -59,6 +61,18 @@ class ProviderHttpClient implements ProviderClient
     public function put(string $path, array $payload, ?User $user = null, ?int $relatedTransferId = null): Response
     {
         return $this->send('PUT', $path, $payload, $user, $relatedTransferId);
+    }
+
+    /** Dedicated non-financial quote path; the durable remittance claim guard stays separate. */
+    public function postExactDynamicReferenceQuote(string $path, User $user): Response
+    {
+        if ($this->serviceConfigKey !== 'nium' || $this->dynamicReferenceQuote === null || $this->dynamicPayoutClaim !== null) {
+            throw new RuntimeException('dynamic_quote_transport_binding_changed');
+        }
+        $json = $this->dynamicReferenceQuote->json();
+        // Shape/fence input only. No decoded numeric value is used for the wire.
+        $payload = json_decode($json, true, 64, JSON_THROW_ON_ERROR);
+        return $this->send('POST', $path, $payload, $user, null, $json);
     }
 
     public function postExactJson(string $path, string $json, User $user): Response
@@ -107,6 +121,12 @@ class ProviderHttpClient implements ProviderClient
         $quote = $this->dynamicReferenceQuote;
         $client = (string) config('services.nium.client_id');
         $environment = DynamicPayoutEnvironment::configured();
+        if ($environment->identity === 'production') {
+            if ($this->dynamicProductionAdmission === null || $quote === null || $user === null) {
+                throw new RuntimeException('dynamic_live_admission_denied');
+            }
+            $this->dynamicProductionAdmission->assertQuote($quote, $user);
+        }
         $path = '/api/v1/client/'.urlencode($client).'/quotes';
         $environment->assertQuoteReferenceEndpoint($path, $client);
         if ($this->serviceConfigKey !== 'nium' || $method !== 'POST' || $url !== $environment->origin.$path
@@ -130,6 +150,15 @@ class ProviderHttpClient implements ProviderClient
         ?string $exactJson = null,
     ): Response {
         OwnerFirst::outside();
+        if ($this->preparationAttempt !== null) {
+            // A GET-only capability cannot enter a financial POST or share a wire claim.
+            if ($this->beforeDispatch === null || $this->dynamicPayoutClaim !== null || $this->dynamicReferenceQuote !== null
+                || $this->dynamicProductionAdmission !== null || $this->readOnlyVirtualAccountReconciliation || $exactJson !== null) {
+                throw new RuntimeException('dynamic_eligibility_scope_changed');
+            }
+            $this->preparationAttempt->claim($this->serviceConfigKey, $method, $path, $payload,
+                $this->operationalContext['operation'] ?? null);
+        }
         $capturedRequestBody = null;
         $capturedRequestHeaders = [];
         $assignmentTarget = null;
@@ -137,7 +166,7 @@ class ProviderHttpClient implements ProviderClient
         $sgdQuote = false;
         if ($this->dynamicReferenceQuote !== null) {
             $this->assertDynamicReferenceQuote($method, $this->buildUrl($path),
-                json_encode($payload, JSON_THROW_ON_ERROR), $user, $relatedTransferId);
+                $exactJson ?? json_encode($payload, JSON_THROW_ON_ERROR), $user, $relatedTransferId);
         }
         if ($this->serviceConfigKey === 'nium') {
             $fence = app(\App\Services\Nium\NiumSgdAdmissionFence::class);
@@ -165,6 +194,10 @@ class ProviderHttpClient implements ProviderClient
             throw new RuntimeException('VA reconciliation requires read-only transport and authentication outside transactions.');
         }
         $request = $this->baseRequest();
+        if ($this->preparationAttempt !== null) {
+            $timeout = $this->preparationAttempt->timeoutSeconds();
+            $request = $request->timeout($timeout)->connectTimeout($timeout)->withoutRedirecting()->retry(1, 0);
+        }
         if ($this->dynamicPayoutClaim !== null) {
             $request = $request->withoutRedirecting()->retry(1, 0)
                 ->beforeSending(function (Request $outgoing): void {
@@ -184,11 +217,27 @@ class ProviderHttpClient implements ProviderClient
             // Authentication must not perform a token-acquisition POST; redirects cannot change target.
             $request = $request->withoutRedirecting()->retry(1, 0);
         }
-        if ($this->beforeDispatch !== null) {
+        if ($this->beforeDispatch !== null && $this->preparationAttempt === null) {
             // Payout authorization is checked after authentication preparation,
             // immediately before transport. Never redirect or automatically retry it.
             $request = $request->withoutRedirecting()->retry(1, 0)
                 ->beforeSending($this->beforeDispatch);
+        }
+        if ($this->preparationAttempt !== null) {
+            // Only this typed GET path clamps options after its current authorization.
+            // Defaults and financial POST single-dispatch callbacks are unchanged.
+            $request = $request->withMiddleware(function (callable $handler): \Closure {
+                return function (\Psr\Http\Message\RequestInterface $outgoing, array $options) use ($handler) {
+                    $bound = (new Request($outgoing))->withData($options['laravel_data'] ?? []);
+                    ($this->beforeDispatch)($bound);
+                    $this->preparationAttempt->beforeSending($bound);
+                    $timeout = $this->preparationAttempt->timeoutSeconds();
+                    $options['timeout'] = $timeout;
+                    $options['connect_timeout'] = $timeout;
+                    $options['allow_redirects'] = false;
+                    return $handler($outgoing, $options);
+                };
+            });
         }
         if ($this->dynamicReferenceQuote !== null) {
             $request = $request->withoutRedirecting()->retry(1, 0)

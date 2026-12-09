@@ -15,6 +15,9 @@ use App\Services\Compliance\ComplianceEvidenceService;
 use App\Services\Integrations\ProviderOnboardingEligibilityException;
 use App\Services\Integrations\ProviderOnboardingReadinessService;
 use App\Services\Nium\NiumCurrentBiometricKyc;
+use App\Services\Nium\NiumHkApprovedKycMethod;
+use App\Services\Nium\NiumHkApprovedKycWorkflow;
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Services\Nium\NiumCustomerOnboardingService;
 use App\Services\Nium\NiumHkManualSubmitKycService;
 use App\Services\Nium\NiumHkManualKycResubmissionService;
@@ -154,6 +157,63 @@ class UserKycSubmissionController extends Controller
         }
     }
 
+    public function submitManualKyc(Request $request, User $user, NiumHkApprovedKycMethod $methods,
+        NiumHkApprovedKycWorkflow $workflow): JsonResponse
+    {
+        abort_unless($request->user()?->hasPermission('kyc.approve') === true, 403);
+        $user = $this->resolveManageableUser($user);
+        // Share the existing Admin submission lock; server-side identity supplies
+        // the stable key, regardless of repeated clicks or client reloads.
+        $lock = Cache::lock("manual-nium-submit-kyc:{$user->id}", 120);
+        if (! $lock->get()) {
+            return response()->json(['message' => 'A KYC submission is already in progress. Refresh the application status.',
+                'state' => 'submitting', 'condition' => null, 'biometric_url' => null], 409);
+        }
+        try {
+            try {
+                $submission = $methods->initiateManual($user, $request->user());
+                $result = $workflow->advance($user->fresh(), $submission->provider);
+                if ($result['retry'] ?? false) {
+                    ContinueNiumCustomerOnboardingJob::dispatch((int) $user->id, (int) $submission->provider_id)
+                        ->delay(now()->addSeconds(30))->afterCommit();
+                }
+            } catch (RuntimeException) {
+                return response()->json(['message' => 'Manual KYC requires an eligible internally approved HK Corporate Full application. Review any unresolved submission or invalid application evidence.',
+                    'state' => 'blocked', 'condition' => 'manual_approval_required', 'biometric_url' => null,
+                    'applicant_kyc' => $workflow->statusFor($user)], 409);
+            } catch (Throwable) {
+                return response()->json(['message' => 'Manual KYC could not be confirmed. Refresh the application status and review the existing operation before trying again.',
+                    'state' => 'blocked', 'condition' => 'admission_review_required', 'biometric_url' => null,
+                    'applicant_kyc' => $workflow->statusFor($user)], 409);
+            }
+            $state = $result['state'];
+            $condition = $result['condition'];
+            $message = match ($condition) {
+                'provider_applicant_eligibility_unverified' => 'Manual KYC requires authenticated Applicant identity and an eligible KYC status. Review current Nium details before submission.',
+                'proof_of_address_contract_unverified' => 'Manual KYC is blocked: approved Applicant Proof of Address evidence is missing and the provider contract for omitting it is unverified.',
+                'manual_document_prerequisite_missing' => 'Manual KYC is blocked: review approved Applicant passport/address documents and their Nium upload evidence.',
+                'documents_processing' => 'Manual KYC is pending while approved documents become available. The initiated operation will continue automatically.',
+                'reservation_requires_review' => 'An existing Manual submission reservation requires review. No provider request will be replayed.',
+                'onboarding_unconfirmed' => 'Customer onboarding is unconfirmed. Review its existing reconciliation state before continuing Manual KYC.',
+                'admission_review_required' => 'Manual KYC is blocked by current eligibility or submission evidence. Review the application status before continuing.',
+                default => match ($state) {
+                    'accepted' => 'Manual KYC submitted and awaiting Nium compliance review. Submission acceptance is not KYC approval.',
+                    'rejected' => 'Nium rejected this Manual submission. Review the existing result; automatic resubmission is blocked.',
+                    'unknown' => 'The Manual submission outcome is unknown. Reconcile the existing operation; it will not be replayed.',
+                    'response_review' => 'The Manual submission response requires review. It will not be replayed.',
+                    default => 'Manual KYC is pending. Refresh the application status before taking further action.',
+                },
+            };
+            $held = in_array($state, ['blocked', 'waiting_provider_eligibility', 'waiting_documents'], true)
+                && ! ($result['retry'] ?? false);
+            $pending = in_array($state, ['queued', 'submitting', 'waiting_documents', 'eligible_first_submission'], true);
+            return response()->json(['message' => $message, 'state' => $state, 'condition' => $condition,
+                'biometric_url' => null, 'applicant_kyc' => $workflow->statusFor($user)], $held ? 409 : ($pending ? 202 : 200));
+        } finally {
+            $lock->release();
+        }
+    }
+
     public function index(Request $request): JsonResponse
     {
         $validated = $request->validate([
@@ -213,6 +273,8 @@ class UserKycSubmissionController extends Controller
             'kyc_profile' => $user->kycProfile,
             'kyc_submission' => $user->kycProfile,
             'biometric_kyc' => $currentBiometricKyc->forUser($user),
+            'applicant_kyc' => app(NiumHkApprovedKycWorkflow::class)->statusFor($user),
+            'permissions' => ['submit_manual_kyc' => request()->user()?->hasPermission('kyc.approve') === true],
         ]);
     }
 
@@ -228,7 +290,9 @@ class UserKycSubmissionController extends Controller
 
         $validated = $request->validate([
             'review_note' => ['sometimes', 'nullable', 'string', 'max:1000'],
+            'applicant_kyc_method' => ['sometimes', 'string', Rule::in(['biometric_kyc', 'manual_kyc'])],
         ]);
+        abort_unless($request->user()?->hasPermission('kyc.approve') === true, 403);
 
         $approvalLock = Cache::lock("kyc-approval:{$user->id}", 120);
 
@@ -240,6 +304,18 @@ class UserKycSubmissionController extends Controller
         }
 
         try {
+            $methods = app(NiumHkApprovedKycMethod::class);
+            $methods->assertRequested((int) $user->id, $validated['applicant_kyc_method'] ?? null);
+            $committed = $methods->submission((int) $user->id);
+            if ($methods->forUser((int) $user->id) !== null
+                && in_array($user->kycProfile?->status, ['approved', 'verified'], true)
+                && ($committed->status !== 'failed' || ! $this->isSafeNiumOnboardingRetry($committed))
+                && ($committed->status !== 'pending' || $methods->forUser((int) $user->id) === 'manual_kyc'
+                    || $committed->provider_account_id !== null)) {
+                return response()->json(['message' => 'The KYC approval and Applicant method are already committed.',
+                    'kyc_profile' => $user->kycProfile, 'kyc_submission' => $user->kycProfile,
+                    'applicant_kyc' => app(NiumHkApprovedKycWorkflow::class)->statusFor($user)]);
+            }
             $provider = IntegrationProvider::query()
                 ->where('code', PrimaryProvider::code())
                 ->where('status', 'active')
@@ -283,6 +359,7 @@ class UserKycSubmissionController extends Controller
             }
 
             $amlBypassApplied = false;
+            $approvalAlreadyCommitted = false;
             $kycProfile = $this->reviewProfile(
                 request: $request,
                 user: $user,
@@ -291,7 +368,21 @@ class UserKycSubmissionController extends Controller
                 amlScreeningService: $amlScreeningService,
                 complianceEvidenceService: $complianceEvidenceService,
                 amlBypassApplied: $amlBypassApplied,
+                applicantKycMethod: $validated['applicant_kyc_method'] ?? null,
+                approvalAlreadyCommitted: $approvalAlreadyCommitted,
             );
+
+            if ($approvalAlreadyCommitted) {
+                return response()->json(['message' => 'The KYC approval and Applicant method are already committed.',
+                    'kyc_profile' => $kycProfile, 'kyc_submission' => $kycProfile,
+                    'applicant_kyc' => app(NiumHkApprovedKycWorkflow::class)->statusFor($user)]);
+            }
+
+            if ($methods->forUser((int) $user->id) === 'manual_kyc') {
+                return response()->json(['message' => 'KYC approved for Manual KYC. An authorized Admin must use Submit Manual KYC to initiate submission; provider eligibility remains required.',
+                    'user' => $user->fresh(), 'kyc_profile' => $kycProfile, 'kyc_submission' => $kycProfile,
+                    'applicant_kyc' => app(NiumHkApprovedKycWorkflow::class)->statusFor($user)], 202);
+            }
 
             if ($provider === null) {
                 return response()->json([
@@ -324,6 +415,7 @@ class UserKycSubmissionController extends Controller
                         'kyc_profile' => $kycProfile,
                         'kyc_submission' => $kycProfile,
                         'provider_account' => $providerAccount,
+                        'applicant_kyc' => app(NiumHkApprovedKycWorkflow::class)->statusFor($user),
                     ], 202);
                 }
 
@@ -374,6 +466,7 @@ class UserKycSubmissionController extends Controller
                 'kyc_profile' => $kycProfile,
                 'kyc_submission' => $kycProfile,
                 'provider_account' => $providerAccount,
+                'applicant_kyc' => app(NiumHkApprovedKycWorkflow::class)->statusFor($user),
             ]);
         } finally {
             $approvalLock->release();
@@ -536,6 +629,8 @@ class UserKycSubmissionController extends Controller
         ?AmlScreeningService $amlScreeningService = null,
         ?ComplianceEvidenceService $complianceEvidenceService = null,
         ?bool &$amlBypassApplied = null,
+        ?string $applicantKycMethod = null,
+        ?bool &$approvalAlreadyCommitted = null,
     ): KycProfile {
         /** @var KycProfile $kycProfile */
         $kycProfile = $user->kycProfile()
@@ -555,7 +650,21 @@ class UserKycSubmissionController extends Controller
             }
         }
 
-        return DB::transaction(function () use ($request, $user, $kycProfile, $status, $reviewNote, $rejectionReason, $requirementReviews, $complianceEvidenceService, $amlBypassApplied): KycProfile {
+        return OwnerFirst::users([$user->id], function () use ($request, $user, $kycProfile, $status, $reviewNote, $rejectionReason, $requirementReviews, $complianceEvidenceService, $amlBypassApplied, $applicantKycMethod, &$approvalAlreadyCommitted): KycProfile {
+            $kycProfile = KycProfile::query()->whereKey($kycProfile->id)->lockForUpdate()->firstOrFail();
+            if ($status === 'verified') {
+                $methods = app(NiumHkApprovedKycMethod::class);
+                $methods->assertRequested((int) $user->id, $applicantKycMethod);
+                $committed = $methods->submission((int) $user->id);
+                if ($methods->forUser((int) $user->id) !== null
+                    && in_array($kycProfile->status, ['approved', 'verified'], true)
+                    && ($committed->status !== 'failed' || ! $this->isSafeNiumOnboardingRetry($committed))
+                    && ($committed->status !== 'pending' || $methods->forUser((int) $user->id) === 'manual_kyc'
+                        || $committed->provider_account_id !== null)) {
+                    $approvalAlreadyCommitted = true;
+                    return $kycProfile->fresh();
+                }
+            }
             $previousStatus = $kycProfile->status;
             $reviewedByUserId = $request->user()?->id;
 
@@ -600,6 +709,7 @@ class UserKycSubmissionController extends Controller
                     ipAddress: $request->ip(),
                     userAgent: $request->userAgent(),
                 );
+                app(NiumHkApprovedKycMethod::class)->bindApproval($kycProfile, $request->user(), $applicantKycMethod, $previousStatus);
             } else {
                 $complianceEvidenceService?->invalidateNiumSubmission(
                     profile: $kycProfile->fresh(),

@@ -21,6 +21,7 @@ final class DynamicPayoutReconciler
     public function reconcile(string $id): void
     {
         OwnerFirst::outside();
+        if ($this->dispatcher->isV2($id)) { $this->dispatcher->reconcileV2($id); return; }
         if (config('nium_dynamic_payouts.reconciliation_enabled', false) !== true) {
             return;
         }

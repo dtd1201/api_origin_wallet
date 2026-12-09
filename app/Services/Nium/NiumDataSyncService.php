@@ -187,11 +187,20 @@ class NiumDataSyncService implements DataSyncProvider
         }
 
         $account = $user->providerAccounts()->where('provider_id', $provider->id)->firstOrFail();
+        $funding = new NiumFundingReconciliation;
+        $client = $this->niumService->clientId();
+        $funding->prepare($account, $client);
+        $fundingReplay = $funding->replayPlan($account, $client);
         $startAt = $account->transactions_last_synced_at?->copy()->subDay()
             ?? now()->subDays((int) config('services.nium.transaction_sync_days', 30));
+        // Historical funding has its own bounded cyclic scan; never widen this recent read-model query.
+        $scanStartedAt = now()->toISOString();
+        $responseHashes = [];
+        $exactComplete = true;
         $pageSize = min(max((int) config('services.nium.transaction_sync_page_size', 100), 1), 200);
         $maxPages = min(max((int) config('services.nium.transaction_sync_max_pages', 20), 1), 100);
         $items = [];
+        $transactionsComplete = false;
 
         for ($page = 0; $page < $maxPages; $page++) {
             $response = $this->niumService->get(
@@ -211,22 +220,50 @@ class NiumDataSyncService implements DataSyncProvider
             );
 
             $data = $this->successfulJson($response, 'Nium transaction sync failed.');
+            $responseHashes[] = hash('sha256', $response->body());
             $pageItems = $this->items($data, ['transactions', 'data.transactions', 'wallet.transactions', 'content', 'data']);
-            $items = [...$items, ...$pageItems];
+            try {
+                $exact = \App\Services\Nium\DynamicConfirmation\ExactProviderJson::decode('{"payload":'.$response->body().'}')['payload'];
+                $exactItems = $this->items($exact, ['transactions', 'data.transactions', 'wallet.transactions', 'content', 'data']);
+            } catch (\Throwable) {
+                // Preserve unrelated ingestion. A recognized Dynamic row below must have exact bytes.
+                $exactItems = [];
+                $exactComplete = false;
+            }
+            if (count($exactItems) !== count($pageItems)) $exactComplete = false;
+            foreach ($pageItems as $index => $item) $items[] = ['legacy' => $item, 'exact' => $exactItems[$index] ?? []];
 
             $totalPages = (int) (Arr::get($data, 'totalPages') ?? Arr::get($data, 'data.totalPages') ?? 0);
             if ($pageItems === [] || count($pageItems) < $pageSize || ($totalPages > 0 && $page + 1 >= $totalPages)) {
+                $transactionsComplete = $totalPages > 0 ? $page + 1 >= $totalPages : count($pageItems) < $pageSize;
                 break;
             }
         }
-        $count = OwnerFirst::users([$user->id], function () use ($items, $provider, $user, $account): int {
+        $observedAt = now()->toISOString();
+        // Bounded historical coverage alongside the unchanged recent read-model sync.
+        // Fetch before the owner transaction. An unavailable history batch retains its window;
+        // it must not block independent recent validation/ingestion or authorize partial credits.
+        $fundingBatch = null;
+        $fundingReplayFailure = null;
+        if ($fundingReplay !== null) {
+            try {
+                $fundingBatch = $funding->replayBatch($account, $client, $this->niumService, $endpoint, $fundingReplay, $pageSize, $maxPages);
+            } catch (NiumFundingReplayUnavailable $exception) {
+                $fundingReplayFailure = $exception->getMessage();
+            }
+        }
+        $count = OwnerFirst::users([$user->id], function () use ($items, $provider, $user, $account, $transactionsComplete,
+            $funding, $client, $responseHashes, $scanStartedAt, $observedAt, $exactComplete, $fundingReplay, $fundingBatch): int {
             $count = 0;
+            $dynamicMovementCounts = \App\Services\Nium\DynamicConfirmation\DynamicTransactionCorrelation::movementCounts(array_column($items, 'exact'));
             $currentAccount = $user->providerAccounts()->whereKey($account->id)->where('provider_id', $provider->id)->lockForUpdate()->firstOrFail();
             if ($currentAccount->external_customer_id !== $account->external_customer_id
                 || $currentAccount->external_account_id !== $account->external_account_id) {
                 throw new RuntimeException('Nium transaction sync account binding changed.');
             }
-            foreach ($items as $item) {
+            foreach ($items as $pair) {
+                $item = $pair['legacy'];
+                $exactItem = $pair['exact'];
                 $externalTransactionId = $this->value($item, [
                     // transactionId is shared by Nium transaction sync and
                     // remittance webhooks, so use it as the canonical identity
@@ -269,6 +306,73 @@ class NiumDataSyncService implements DataSyncProvider
                         'retrievalReferenceNumber', 'authCode', 'paymentId', 'payment_id', 'clientReference', 'client_reference',
                     ]))),
                 ]);
+                $dynamic = null;
+                // Recognition for mapping is not proof that authCode is an order alias.
+                // Read association and financial order authority are separate policy decisions.
+                $references = array_values(array_filter([$item['systemReferenceNumber'] ?? null, $item['authCode'] ?? null], 'is_string'));
+                $observedExternalId = is_string($exactItem['externalId'] ?? null) ? $exactItem['externalId'] : null;
+                // Gate only the UUID-column lookup; retain the exact provider value for conflict checks below.
+                $lookupOperationKey = \Illuminate\Support\Str::isUuid($observedExternalId) ? $observedExternalId : null;
+                $candidates = $transfer === null && ($references !== [] || $lookupOperationKey !== null)
+                    ? \App\Models\NiumDynamicIntent::query()->where('execution_contract_version', 2)
+                        ->where('user_id', $user->id)->where('provider_id', $provider->id)
+                        ->where('provider_account_id', $account->id)->where('customer', $account->external_customer_id)
+                        ->where('source_wallet', $account->external_account_id)
+                        ->whereHas('outbox', fn ($q) => $q->where(function ($q) use ($references, $lookupOperationKey): void {
+                            $q->whereIn('provider_reference', $references);
+                            if ($lookupOperationKey !== null) $q->orWhere('operation_key', $lookupOperationKey);
+                        }))->limit(2)->get()
+                    : collect();
+                if ($candidates->count() > 1) throw new RuntimeException('dynamic_transaction_mapping_ambiguous');
+                if ($candidates->count() === 1 && in_array($item['transactionType'] ?? null, ['Remittance_Debit', 'Remittance_Debit_External'], true)) {
+                    if (! $transactionsComplete) throw new RuntimeException('dynamic_transaction_mapping_batch_incomplete');
+                    $intent = $candidates->sole();
+                    $dynamic = (new NiumDynamicWalletMapping)->project($exactItem);
+                    if ($dynamic['currency'] !== $intent->source_currency
+                        || $dynamic['metadata']['destination']['currency'] !== $intent->destination_currency
+                        || (isset($exactItem['clientHashId']) && $exactItem['clientHashId'] !== $this->niumService->clientId())) {
+                        throw new RuntimeException('dynamic_transaction_mapping_scope_conflict');
+                    }
+                    $externalTransactionId = \App\Services\Nium\DynamicConfirmation\DynamicTransactionCorrelation::movementId($exactItem);
+                    if ($externalTransactionId === null) throw new RuntimeException('dynamic_transaction_movement_identity_unverified');
+                    if (($dynamicMovementCounts[$externalTransactionId] ?? 0) !== 1) {
+                        throw new RuntimeException('dynamic_transaction_movement_identity_duplicate');
+                    }
+                    $binding = \App\Services\Nium\DynamicConfirmation\DynamicTransactionCorrelation::forIntent($intent, $intent->outbox);
+                    $orderMovements = array_filter(array_column($items, 'exact'), fn (array $row) =>
+                        \App\Services\Nium\DynamicConfirmation\DynamicTransactionCorrelation::remittanceCandidate($binding, $row));
+                    if (count($orderMovements) !== 1) {
+                        throw new RuntimeException('dynamic_transaction_mapping_ambiguous');
+                    }
+                    if (\App\Services\Nium\DynamicConfirmation\DynamicTransactionCorrelation::contradictory($binding, $exactItem)) {
+                        throw new RuntimeException('dynamic_transaction_mapping_correlation_conflict');
+                    }
+                    $correlation = \App\Services\Nium\DynamicConfirmation\DynamicTransactionCorrelation::assess($binding, $exactItem,
+                        $dynamicMovementCounts[$externalTransactionId]);
+                    $reference = $intent->outbox->provider_reference;
+                    $verified = $correlation['read_model_associated'];
+                    $fee = NiumDynamicFeeObservation::project($exactItem, $dynamic['currency'], $verified ? $intent : null);
+                    $dynamic['fee_amount'] = $fee['storage_amount'];
+                    $dynamic['metadata']['fee_observation'] = $fee['metadata'];
+                    if ($verified && \App\Models\Transaction::query()->where('user_id', $user->id)->where('provider_id', $provider->id)
+                        ->where('raw_data->dynamic_wallet_mapping->verified_intent_id', $intent->id)
+                        ->where('external_transaction_id', '!=', $externalTransactionId)
+                        ->where(function ($q) use ($externalTransactionId): void {
+                            $q->whereNull('raw_data->auth_code')->orWhere('raw_data->auth_code', '!=', $externalTransactionId);
+                        })->exists()) {
+                        throw new RuntimeException('dynamic_transaction_mapping_ambiguous');
+                    }
+                    $dynamic['metadata']['correlation'] = $correlation;
+                    $dynamic['metadata'] += ['verified_intent_id' => $verified ? $intent->id : null,
+                        'provider_reference' => $verified ? $reference : null, 'movement_id' => $externalTransactionId,
+                        'operation_key' => $verified ? $binding['operation_key'] : null,
+                        'request_sha256' => $verified ? $binding['outbound_request_sha256'] : null,
+                        'outbound_external_id' => $verified ? $binding['outbound_external_id'] : null,
+                        'observed_external_id' => $exactItem['externalId'] ?? null,
+                        'receiving_account_id' => $verified ? $binding['scope']['receiving_account_id'] : null,
+                        'client' => $exactItem['clientHashId'] ?? null,
+                        'customer' => $account->external_customer_id, 'wallet' => $account->external_account_id];
+                }
                 $currency = strtoupper((string) ($this->value($item, ['currency', 'currencyCode']) ?: $transfer?->source_currency ?: 'USD'));
                 $amount = $this->numericValue($item, ['amount', 'transactionAmount', 'sourceAmount', 'cardTransactionAmount', 'authAmount', 'billingAmount',], 0);
 
@@ -278,15 +382,15 @@ class NiumDataSyncService implements DataSyncProvider
                         'bank_account_id' => $transfer?->source_bank_account_id,
                         'transfer_id' => $transfer?->id,
                         'transaction_type' => $this->value($item, ['type', 'transactionType']),
-                        'direction' => $this->direction($item, $amount),
-                        'currency' => $currency,
-                        'amount' => abs((float) $amount),
-                        'fee_amount' => $this->numericValue($item, ['fee', 'feeAmount', 'markupAmount'], 0),
+                        'direction' => $dynamic['direction'] ?? $this->direction($item, $amount),
+                        'currency' => $dynamic['currency'] ?? $currency,
+                        'amount' => $dynamic['amount'] ?? abs((float) $amount),
+                        'fee_amount' => $dynamic !== null ? $dynamic['fee_amount'] : $this->numericValue($item, ['fee', 'feeAmount', 'markupAmount'], 0),
                         'description' => $this->value($item, ['description', 'remarks', 'narration']),
                         'reference_text' => $this->value($item, ['reference', 'clientReference', 'customerComments']),
-                        'status' => $transfer !== null
+                        'status' => $dynamic['status'] ?? ($transfer !== null
                             ? $this->normalizeTransactionStatus($transfer->status)
-                            : $this->normalizeTransactionStatus($this->value($item, ['status'])),
+                            : $this->normalizeTransactionStatus($this->value($item, ['status']))),
                         'booked_at' => $this->value($item, ['dateTime', 'createdAt', 'transactionDate']) ?? now(),
                         'value_date' => $this->value($item, ['valueDate', 'date']) ?? now(),
                         'raw_data' => array_filter([
@@ -310,6 +414,7 @@ class NiumDataSyncService implements DataSyncProvider
                                 'systemReferenceNumber',
                                 'system_reference_number',
                             ]),
+                            'dynamic_wallet_mapping' => $dynamic['metadata'] ?? null,
                             'rfi_details' => $item['rfiDetails'] ?? [],
                         ], static fn ($value) => $value !== null && $value !== ''),
                     ],
@@ -317,10 +422,21 @@ class NiumDataSyncService implements DataSyncProvider
 
                 $count++;
             }
+            $funding->reconcile($currentAccount, $client, array_column($items, 'exact'), $responseHashes,
+                $scanStartedAt, $observedAt, $transactionsComplete && $exactComplete);
+            if ($fundingBatch !== null) $funding->reconcile($currentAccount, $client, $fundingBatch['records'], $fundingBatch['hashes'],
+                $fundingBatch['started'], $fundingBatch['observed'], true, $fundingReplay);
             $currentAccount->update(['transactions_last_synced_at' => now()]);
             return $count;
         }, 3);
 
+        if ($fundingReplayFailure !== null) {
+            $retry = ['status' => 'retry_pending', 'reason' => $fundingReplayFailure,
+                'startDate' => $fundingReplay['startDate'], 'endDate' => $fundingReplay['endDate']];
+            \Illuminate\Support\Facades\Log::warning('Nium historical funding replay deferred.',
+                ['provider_account_id' => $account->id, ...$retry]);
+            return ['synced_transactions' => $count, 'funding_replay' => $retry];
+        }
         return ['synced_transactions' => $count];
     }
 

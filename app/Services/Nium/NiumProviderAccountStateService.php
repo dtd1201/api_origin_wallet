@@ -4,6 +4,7 @@ namespace App\Services\Nium;
 
 use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Models\AuditLog;
+use App\Models\Balance;
 use App\Models\KycProviderSubmission;
 use App\Models\User;
 use App\Models\UserProviderAccount;
@@ -36,10 +37,14 @@ class NiumProviderAccountStateService
         ?string $ipAddress = null,
         ?string $userAgent = null,
         ?string $requestId = null,
+        ?array $expectedKycMetadata = null,
     ): UserProviderAccount {
-        return OwnerFirst::account($providerAccount, function ($context) use ($providerAccount, $payload, $source, $ipAddress, $userAgent, $requestId): UserProviderAccount {
+        return OwnerFirst::account($providerAccount, function ($context) use ($providerAccount, $payload, $source, $ipAddress, $userAgent, $requestId, $expectedKycMetadata): UserProviderAccount {
             $providerAccount = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $this->assertNotReservedIncompleteCustomerRetryFixture($providerAccount);
+            if ($expectedKycMetadata !== null && $expectedKycMetadata !== self::kycMetadataSnapshot($providerAccount)) {
+                throw new RuntimeException('Nium KYC state changed during customer retrieval; a fresh retrieval is required.');
+            }
             try {
                 return $this->applyAuthenticatedStateToLockedAccount($providerAccount, $payload, $source);
             } catch (NiumProviderIdConflictException $exception) {
@@ -50,6 +55,11 @@ class NiumProviderAccountStateService
                 throw $exception;
             }
         });
+    }
+
+    public static function kycMetadataSnapshot(UserProviderAccount $account): array
+    {
+        return Arr::only((array) $account->metadata, ['nium_entity_kyc_states', 'nium_submit_kyc_attempts']);
     }
 
     public function applyRestrictiveNotification(
@@ -234,17 +244,7 @@ class NiumProviderAccountStateService
         return OwnerFirst::account($providerAccount, function () use ($providerAccount, $payload, $source): UserProviderAccount {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $before = $this->auditState($account);
-            $entityStates = (array) Arr::get((array) $account->metadata, 'nium_entity_kyc_states', []);
-
-            if (isset($payload['kycStatus'])) {
-                $entityKey = (string) ($payload['referenceId'] ?? $payload['entityType'] ?? 'customer');
-                $entityStates['ref_'.$this->safeValues->fingerprint($entityKey)] = array_filter([
-                    'kyc_status' => $this->safeValues->kycStatus($payload['kycStatus']),
-                    'kyc_mode' => $this->safeValues->kycMode($payload['kycMode'] ?? null),
-                    'entity_type' => $this->safeValues->entityType($payload['entityType'] ?? null),
-                    'updated_at' => now()->toISOString(),
-                ], static fn ($value) => $value !== null && $value !== '');
-            }
+            $entityStates = $this->authenticatedStateProjector->entityStates($account, $payload, $source);
 
             $complianceStatus = $this->complianceStatus($payload, $account);
             $oddStatus = $this->oddStatus($payload, $account);
@@ -289,6 +289,27 @@ class NiumProviderAccountStateService
         }
 
         return $providerAccount;
+    }
+
+    /** Dynamic-only: resolve the account owning the selected USD wallet, never the newest account. */
+    public function assertEligibleForWallet(User $user, Balance $wallet): UserProviderAccount
+    {
+        if ((string) $wallet->user_id !== (string) $user->id || $wallet->currency !== 'USD'
+            || ! is_string($wallet->external_account_id) || $wallet->external_account_id === '') {
+            throw new RuntimeException('dynamic_usd_wallet_unavailable');
+        }
+        $accounts = $user->providerAccounts()->where('provider_id', $wallet->provider_id)
+            ->where('external_account_id', $wallet->external_account_id)->limit(2)->get();
+        if ($accounts->count() !== 1) {
+            throw new RuntimeException('dynamic_usd_wallet_unavailable');
+        }
+        $account = $accounts->sole();
+        if ($account->provider?->code !== 'nium' || $account->provider?->status !== 'active'
+            || ! $this->isEligibleAccount($account, true)) {
+            throw new RuntimeException('dynamic_provider_account_ineligible');
+        }
+
+        return $account;
     }
 
     /**
@@ -475,7 +496,10 @@ class NiumProviderAccountStateService
         UserProviderAccount $providerAccount,
     ): void {
         $submission->update(
-            $this->authenticatedStateProjector->submissionUpdates($providerAccount),
+            $this->authenticatedStateProjector->submissionUpdates(
+                $providerAccount,
+                (array) $submission->metadata,
+            ),
         );
     }
 

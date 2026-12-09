@@ -6,9 +6,10 @@ use App\Http\Controllers\Controller;
 use App\Models\ApiToken;
 use App\Models\User;
 use App\Services\Auth\ApiAuthService;
+use App\Services\Auth\AdminEmailMfaService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Validator;
 
 class AdminAuthController extends Controller
 {
@@ -18,66 +19,44 @@ class AdminAuthController extends Controller
 
     public function login(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'email' => ['required', 'email'],
-            'password' => ['required', 'string'],
-        ]);
-
-        $user = User::query()
-            ->with(['profile', 'providerAccounts.provider', 'roles'])
-            ->where('email', $validated['email'])
-            ->first();
-
-        if ($user === null || ! Hash::check($validated['password'], $user->password_hash)) {
-            return response()->json([
-                'message' => 'Invalid credentials.',
-            ], 422);
-        }
-
-        if (! $user->isAdmin()) {
-            return response()->json([
-                'message' => 'This account is not allowed to access admin.',
-            ], 403);
-        }
-
-        return response()->json($this->apiAuthService->startLogin($user), 202);
+        return app(MandatoryAuthController::class)->login($request);
     }
 
     public function verifyLogin(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'email' => ['required', 'email'],
-            'verification_code' => ['required', 'digits:6'],
-        ]);
-
-        [, $payload] = $this->apiAuthService->completeLogin(
-            $validated['email'],
-            $validated['verification_code'],
-            (string) $request->userAgent(),
-            function (User $user): void {
-                abort_if(! $user->isAdmin(), 403, 'This account is not allowed to access admin.');
-            },
-            $request->ip(),
-        );
-
-        return response()->json([
-            'message' => 'Login successful.',
-            ...$payload,
-        ]);
+        return app(MandatoryAuthController::class)->verify($request);
     }
 
     public function resendLogin(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'email' => ['required', 'email'],
-        ]);
+        return app(MandatoryAuthController::class)->retired($request);
+    }
 
-        return response()->json(
-            $this->apiAuthService->resendLogin(
-                $validated['email'],
-                adminOnly: true,
-            )
-        );
+    public function requestEmailMfa(Request $request): JsonResponse
+    {
+        [$data, $binding] = $this->emailMfaInput($request, false);
+
+        return response()->json(app(AdminEmailMfaService::class)->request($data['challenge_token'], 'admin', $binding), 202);
+    }
+
+    public function verifyEmailMfa(Request $request): JsonResponse
+    {
+        [$data, $binding] = $this->emailMfaInput($request, true);
+
+        return response()->json(app(AdminEmailMfaService::class)->verify($data['challenge_token'], 'admin', $binding, $data['email_code']));
+    }
+
+    private function emailMfaInput(Request $request, bool $verify): array
+    {
+        $capability = ['required', 'string', 'regex:/\A[0-9a-f]{64}\z/D'];
+        $binding = Validator::make(['client_binding' => $request->header('X-Auth-Client-Binding')],
+            ['client_binding' => $capability])->validate()['client_binding'];
+        $data = $request->validate(['challenge_token' => $capability,
+            'email_code' => $verify ? ['required', 'string', 'regex:/\A[0-9]{6}\z/D'] : ['prohibited'],
+            'email' => ['prohibited'], 'recipient' => ['prohibited'], 'audience' => ['prohibited'],
+            'verification_code' => ['prohibited'], 'totp_code' => ['prohibited']]);
+
+        return [$data, $binding];
     }
 
     public function me(Request $request): JsonResponse
