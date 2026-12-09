@@ -6,6 +6,7 @@ use App\Models\Beneficiary;
 use App\Models\BeneficiaryOperation;
 use App\Models\IntegrationProvider;
 use App\Models\User;
+use App\Services\Nium\NiumBeneficiaryCreateIdentity;
 use App\Services\Wallet\Concurrency\OwnerFirst;
 use Closure;
 use Illuminate\Support\Str;
@@ -23,7 +24,6 @@ class BeneficiaryOperationService
         $key = (string) Str::uuid();
         $snapshot = OwnerFirst::users([$user->id], function () use ($user, $provider, $attributes, $key): Beneficiary {
             $this->lockProvider($provider->id);
-            $this->assertNoUnresolvedCreate($user->id, $provider->id);
             $beneficiary = $user->beneficiaries()->create([
                 ...$attributes, 'user_id' => $user->id, 'provider_id' => $provider->id, 'status' => 'pending',
             ]);
@@ -70,13 +70,18 @@ class BeneficiaryOperationService
         }
         // A direct Create must never register an already registered beneficiary again.
         if ($action === 'create' && filled($locked->external_beneficiary_id)) throw new BeneficiaryOperationConflict;
-        if ($action === 'create') $this->assertNoUnresolvedCreate($locked->user_id, $provider->id);
         $originalStatus = $locked->status;
         $candidate = clone $locked;
         if ($prepare !== null) $prepare($candidate);
         if ((string) $candidate->user_id !== (string) $locked->user_id
             || (string) $candidate->provider_id !== (string) $locked->provider_id
             || $candidate->external_beneficiary_id !== $locked->external_beneficiary_id) throw new BeneficiaryOperationConflict;
+        $niumCreate = $provider->code === 'nium' && ($action === 'create'
+            || ($action === 'update' && blank($locked->external_beneficiary_id)));
+        $identity = $niumCreate ? app(NiumBeneficiaryCreateIdentity::class)->snapshot($candidate) : null;
+        if ($action === 'create' || $niumCreate) {
+            $this->assertNoUnresolvedCreate($locked->user_id, $provider->id, candidateIdentity: $identity);
+        }
         $requestHash = self::fingerprint([$action, $request ?? $candidate->getDirty()]);
         $previous = BeneficiaryOperation::query()->where('beneficiary_id', $locked->id)->orderByDesc('generation')->first();
         if ($action === 'update' && $previous?->state === 'succeeded' && $previous->action === 'update'
@@ -95,6 +100,9 @@ class BeneficiaryOperationService
             'request_hash' => $requestHash,
             'original_status' => $originalStatus, 'new_beneficiary' => $new,
         ]);
+        if ($identity !== null) {
+            $this->saveOperation($operation, ['receipt' => ['create_identity' => app(NiumBeneficiaryCreateIdentity::class)->bind($identity, $operation)]]);
+        }
         $candidate->operationContext = $operation;
         return $candidate->load('user');
     }
@@ -115,7 +123,7 @@ class BeneficiaryOperationService
             // Commit the accepted result before attempting the local business-state save.
             $this->withLocked($snapshot, function (Beneficiary $locked, BeneficiaryOperation $current) use ($snapshot): void {
                 $this->saveOperation($current, ['state' => 'result_recorded',
-                    'receipt' => ['attributes' => $this->resultAttributes($snapshot)]]);
+                    'receipt' => [...($current->receipt ?? []), 'attributes' => $this->resultAttributes($snapshot)]]);
             });
             return $this->applyRecorded($operation->id);
         } catch (Throwable $exception) {
@@ -155,7 +163,7 @@ class BeneficiaryOperationService
         $candidate = clone $beneficiary;
         $candidate->fill($attributes);
         $service->withLocked($beneficiary, function (Beneficiary $locked, BeneficiaryOperation $operation) use ($service, $candidate): void {
-            $service->saveOperation($operation, ['receipt' => ['attributes' => $service->resultAttributes($candidate)]]);
+            $service->saveOperation($operation, ['receipt' => [...($operation->receipt ?? []), 'attributes' => $service->resultAttributes($candidate)]]);
         });
         $beneficiary->fill($attributes);
     }
@@ -165,14 +173,30 @@ class BeneficiaryOperationService
         return $beneficiary->operationContext !== null ? $beneficiary : $beneficiary->fresh();
     }
 
-    public static function beginMutation(Beneficiary $beneficiary, string $step): void
+    public static function beginMutation(Beneficiary $beneficiary, string $step, ?array $receivingPayload = null, ?array $receivingScope = null): void
     {
         $service = app(self::class);
-        $service->withLocked($beneficiary, function (Beneficiary $locked, BeneficiaryOperation $operation) use ($service, $step): void {
+        $service->withLocked($beneficiary, function (Beneficiary $locked, BeneficiaryOperation $operation) use ($service, $step, $receivingPayload, $receivingScope, $beneficiary): void {
+            $receipt = null;
+            if ($step === 'create' && IntegrationProvider::query()->whereKey($operation->provider_id)->value('code') === 'nium') {
+                $receipt = $operation->receipt;
+                $identities = app(NiumBeneficiaryCreateIdentity::class);
+                $identity = $identities->snapshot($beneficiary, $receivingPayload);
+                if (isset($receipt['create_identity']) && $receipt['create_identity']['scope'] !== $identity['scope']) throw new BeneficiaryOperationConflict;
+                if ($receivingScope !== null && ($identity['scope'] === null
+                    || ($receivingScope['client'] ?? null) !== $identity['scope']['client']
+                    || ($receivingScope['customer'] ?? null) !== $identity['scope']['customer'])) throw new BeneficiaryOperationConflict;
+                // Recheck the actual validated payload after preflight, under the
+                // same owner lock used for claims. Refine only our own reservation.
+                $service->assertNoUnresolvedCreate($operation->user_id, $operation->provider_id, $operation->id, $identity);
+                $bound = $identities->bind($identity, $operation);
+                if ($receivingPayload !== null) $bound['authorized_payload_sha256'] = self::fingerprint($receivingPayload);
+                $receipt = [...($receipt ?? []), 'create_identity' => $bound];
+            }
             $steps = $operation->dispatch_steps ?? [];
             if (isset($steps[$step])) throw new BeneficiaryOperationConflict;
             $steps[$step] = true;
-            $service->saveOperation($operation, ['dispatch_steps' => $steps]);
+            $service->saveOperation($operation, ['dispatch_steps' => $steps, ...($receipt !== null ? ['receipt' => $receipt] : [])]);
         });
     }
 
@@ -277,16 +301,29 @@ class BeneficiaryOperationService
         IntegrationProvider::query()->whereKey($providerId)->lock('for key share')->firstOrFail();
     }
 
-    /** Called under the owner lock; payload equality never establishes retry identity. */
-    private function assertNoUnresolvedCreate(int $userId, int $providerId): void
+    /** Called under the owner lock; only verified receiving-account independence permits admission. */
+    private function assertNoUnresolvedCreate(int $userId, int $providerId, ?string $exceptOperation = null, ?array $candidateIdentity = null): void
     {
-        // Without a client key we cannot distinguish a retry from a new intent.
-        // Fail closed across this owner/provider until the earlier Create is resolved,
-        // including old STEP 280 claims whose create_key was a payload hash.
-        if (BeneficiaryOperation::query()->where('user_id', $userId)->where('provider_id', $providerId)
-            ->where(fn ($query) => $query->where('action', 'create')->orWhere('dispatch_steps->create', true))
-            ->whereNotIn('state', ['succeeded', 'rejected'])->exists()) {
-            throw new BeneficiaryOperationConflict;
+        $unresolved = BeneficiaryOperation::query()->where('user_id', $userId)->where('provider_id', $providerId)
+            ->when($exceptOperation !== null, fn ($query) => $query->where('id', '!=', $exceptOperation))
+            ->where(fn ($query) => $query->where('action', 'create')->orWhere('dispatch_steps->create', true)
+                // Nium Update without a registered ID performs Create. Its claim
+                // must already count during preflight, before dispatch_steps is set.
+                ->orWhere(fn ($update) => $update->where('action', 'update')
+                    ->whereExists(fn ($provider) => $provider->selectRaw('1')->from('integration_providers')
+                        ->whereColumn('integration_providers.id', 'beneficiary_operations.provider_id')->where('code', 'nium'))
+                    ->whereNotExists(fn ($registered) => $registered->selectRaw('1')->from('beneficiaries')
+                        ->whereColumn('beneficiaries.id', 'beneficiary_operations.beneficiary_id')
+                        ->whereColumn('beneficiaries.user_id', 'beneficiary_operations.user_id')
+                        ->whereColumn('beneficiaries.provider_id', 'beneficiary_operations.provider_id')
+                        ->whereNotNull('external_beneficiary_id')->whereRaw("external_beneficiary_id ~ '[^[:space:]]'"))))
+            ->whereNotIn('state', ['succeeded', 'rejected'])->get();
+        foreach ($unresolved as $operation) {
+            // Non-Nium behavior and unsupported/missing evidence stay conservative.
+            // Never alter the earlier operation, receipt, generation or lock here.
+            if ($candidateIdentity === null || ! app(NiumBeneficiaryCreateIdentity::class)->independent($candidateIdentity, $operation)) {
+                throw new BeneficiaryOperationConflict;
+            }
         }
     }
 

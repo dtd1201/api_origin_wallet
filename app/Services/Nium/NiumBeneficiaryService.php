@@ -83,13 +83,14 @@ class NiumBeneficiaryService implements BeneficiaryProvider
         $this->verifyAccountIfRequested($beneficiary);
 
         $requestId = BeneficiaryOperationService::requestId($beneficiary);
-        BeneficiaryOperationService::beginMutation($beneficiary, 'create');
+        $receivingScope = ['client' => $this->niumService->clientId(), 'customer' => $this->niumService->customerId($beneficiary->user)];
+        BeneficiaryOperationService::beginMutation($beneficiary, 'create', $payload, $receivingScope);
         $response = $this->niumService->postWithRequestId(
             path: $this->niumService->path(
                 (string) config('services.nium.beneficiary_endpoint'),
                 [
-                    'client' => $this->niumService->clientId(),
-                    'customer' => $this->niumService->customerId($beneficiary->user),
+                    'client' => $receivingScope['client'],
+                    'customer' => $receivingScope['customer'],
                 ],
             ),
             payload: $payload,

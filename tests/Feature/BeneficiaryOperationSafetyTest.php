@@ -6,15 +6,19 @@ namespace Tests\Feature;
 
 use App\Models\ApiRequestLog;
 use App\Models\ApiToken;
+use App\Models\AuditLog;
 use App\Models\Beneficiary;
 use App\Models\BeneficiaryOperation;
 use App\Models\IntegrationProvider;
 use App\Models\NiumApiExchangeEvidence;
 use App\Models\User;
+use App\Models\UserAuthFactor;
 use App\Services\Integrations\BeneficiaryOperationConflict;
 use App\Services\Integrations\BeneficiaryOperationService;
 use App\Services\Integrations\ProviderBeneficiaryManager;
 use App\Services\Nium\NiumBeneficiaryService;
+use App\Services\Nium\NiumBeneficiaryCreateIdentity;
+use App\Services\Nium\NiumAuthenticatedStateProjector;
 use App\Services\Nium\NiumBeneficiaryWriteException;
 use App\Services\Wallet\Concurrency\OwnerLockContractViolation;
 use Closure;
@@ -79,9 +83,33 @@ final class BeneficiaryOperationSafetyTest extends TestCase
             'external_customer_id' => 'fixture-customer', 'external_account_id' => 'fixture-wallet',
             'status' => 'active', 'provider_status' => 'clear', 'customer_id_verified_at' => now(),
             'wallet_id_verified_at' => now(), 'provider_ids_verified_at' => now()]);
+        $factor = new UserAuthFactor;
+        $factor->forceFill([
+            'user_id' => $this->owner->id,
+            'type' => 'totp',
+            'secret_ciphertext' => encrypt('JBSWY3DPEHPK3PXP'),
+            'encryption_key_version' => 'app-v1',
+            'confirmed_at' => now()->subMinute(),
+            'last_accepted_time_step' => intdiv(now()->timestamp, 30) - 2,
+            'version' => 1,
+            'recovery_set_version' => 1,
+        ])->save();
+
         $this->token = Str::random(80);
-        ApiToken::query()->create(['user_id' => $this->owner->id, 'name' => 'fixture-beneficiary',
-            'token_hash' => hash('sha256', $this->token), 'expires_at' => now()->addDay()]);
+        $token = new ApiToken;
+        $token->forceFill([
+            'user_id' => $this->owner->id,
+            'name' => 'fixture-beneficiary',
+            'token_hash' => hash('sha256', $this->token),
+            'expires_at' => now()->addDay(),
+            'audience' => 'user',
+            'mfa_method' => 'totp',
+            'mfa_verified_at' => now(),
+            'auth_epoch' => $this->owner->fresh()->auth_epoch,
+            'factor_id' => $factor->id,
+            'factor_version' => $factor->version,
+            'email_mfa_authorization_version' => null,
+        ])->save();
     }
 
     private function payload(): array
@@ -338,7 +366,7 @@ final class BeneficiaryOperationSafetyTest extends TestCase
         $this->assertSame(1, BeneficiaryOperation::query()->count());
     }
 
-    public function test_old_payload_hash_claim_blocks_a_different_unkeyed_create_without_rewriting_history(): void
+    public function test_old_payload_hash_claim_blocks_same_account_retry_without_rewriting_history(): void
     {
         $this->fakeHttp(fn (Request $request) => $request->method() === 'GET'
             ? $this->response($request) : Http::response([], 503));
@@ -349,8 +377,8 @@ final class BeneficiaryOperationSafetyTest extends TestCase
         $sent = count(Http::recorded());
         try {
             app(ProviderBeneficiaryManager::class)->createForUser($this->provider, $this->owner,
-                [...$this->payload(), 'account_number' => '999999999']);
-            $this->fail('A different payload bypassed an older ambiguous Create.');
+                [...$this->payload(), 'email' => 'changed@example.test']);
+            $this->fail('A different nonidentity payload bypassed an older ambiguous Create.');
         } catch (BeneficiaryOperationConflict) {}
         $this->assertSame($history, $operation->fresh()->getAttributes());
         $this->assertSame(1, BeneficiaryOperation::query()->count());
@@ -782,6 +810,488 @@ final class BeneficiaryOperationSafetyTest extends TestCase
         } catch (BeneficiaryOperationConflict) {}
         $this->assertSame(0, BeneficiaryOperation::query()->count());
         Http::assertNothingSent();
+    }
+
+    public static function identitySources(): array
+    {
+        return ['encrypted reservation' => [false], 'legacy request capture' => [true]];
+    }
+
+    #[DataProvider('identitySources')]
+    public function test_name_address_and_account_aliases_cannot_bypass_unresolved_receiving_account(bool $legacy): void
+    {
+        $this->ambiguousBankAccount($legacy);
+        $history = BeneficiaryOperation::query()->sole()->getAttributes();
+        $beneficiaryBefore = Beneficiary::query()->sole()->getAttributes();
+        $exchange = NiumApiExchangeEvidence::query()->whereHas('apiRequestLog', fn ($query) => $query->where('operation', 'beneficiary_create'))->sole();
+        $exchangeBefore = $exchange->getAttributes();
+        $sent = count(Http::recorded());
+        foreach ([[], ['full_name' => 'Changed spelling'], ['address_line1' => 'Different address'],
+            ['account_number' => '000123456789'],
+            ['account_number' => '123-456-789'], ['swift_bic' => 'HKBCHKHHXXX'],
+            ['raw_data' => ['nium' => ['payout_method' => 'SWIFT', 'routing_info' => [['type' => 'SWIFT', 'value' => 'HKBCHKHH']]]]],
+            ['account_number' => null, 'iban' => '123456789'],
+            ['account_number' => '999999999', 'raw_data' => ['nium' => ['request' => ['beneficiaryAccountNumber' => '123456789']]]],
+        ] as $changes) {
+            try {
+                app(ProviderBeneficiaryManager::class)->createForUser($this->provider, $this->owner, [...$this->payload(), ...$changes]);
+                $this->fail('Unverified receiving-account independence bypassed the claim.');
+            } catch (BeneficiaryOperationConflict) {}
+        }
+        $this->assertSame($history, BeneficiaryOperation::query()->sole()->getAttributes());
+        $this->assertSame($beneficiaryBefore, Beneficiary::query()->sole()->getAttributes());
+        $this->assertSame($exchangeBefore, $exchange->fresh()->getAttributes());
+        $this->assertCount($sent, Http::recorded());
+        $this->assertSame(1, Beneficiary::query()->count());
+    }
+
+    public function test_unregistered_placeholder_update_cannot_bypass_another_ambiguous_create(): void
+    {
+        $placeholder = $this->owner->beneficiaries()->create([...$this->payload(), 'status' => 'pending']);
+        $this->fakeHttp(fn (Request $request) => $request->method() === 'GET'
+            ? $this->response($request) : Http::response([], 400));
+        try { $this->create(); $this->fail('Unverified rejection was accepted.'); } catch (NiumBeneficiaryWriteException) {}
+        $sent = count(Http::recorded());
+        try {
+            app(ProviderBeneficiaryManager::class)->updateForUser($this->provider, $placeholder,
+                fn (Beneficiary $candidate) => $candidate->fill(['email' => 'corrected@example.test']));
+            $this->fail('An update dispatched another create over the unresolved claim.');
+        } catch (BeneficiaryOperationConflict) {}
+        $this->assertCount($sent, Http::recorded());
+        $this->assertSame('pending', $placeholder->fresh()->status);
+        $this->assertSame(1, BeneficiaryOperation::query()->count());
+    }
+
+    public static function unregisteredExternalIds(): array
+    {
+        return ['null' => [null], 'empty' => [''], 'whitespace' => [" \t\n"]];
+    }
+
+    #[DataProvider('unregisteredExternalIds')]
+    public function test_create_on_update_claim_blocks_competing_create_during_preflight_io(?string $externalId): void
+    {
+        $placeholder = $this->owner->beneficiaries()->create([...$this->payload(), 'external_beneficiary_id' => $externalId, 'status' => 'pending']);
+        $insertCompetitor = true;
+        $competitorBlocked = false;
+        $this->fakeHttp(function (Request $request) use (&$insertCompetitor, &$competitorBlocked) {
+            if ($request->method() === 'GET' && $insertCompetitor) {
+                $insertCompetitor = false;
+                // The update claim is committed, but has not authorized create yet.
+                try { $this->create(); $this->fail('The preflight create-on-update claim was bypassed.'); } catch (BeneficiaryOperationConflict) {
+                    $competitorBlocked = true;
+                }
+            }
+            return $this->response($request);
+        });
+        $created = app(ProviderBeneficiaryManager::class)->updateBeneficiary($this->provider, $placeholder);
+        $update = BeneficiaryOperation::query()->sole();
+        $this->assertTrue($competitorBlocked);
+        $this->assertSame('update', $update->action);
+        $this->assertSame('succeeded', $update->state);
+        $this->assertNull($update->active_beneficiary_id);
+        $this->assertSame(['create' => true], $update->dispatch_steps);
+        $this->assertSame('active', $created->status);
+        $this->assertSame(1, Beneficiary::query()->count());
+        $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+    }
+
+    public function test_registered_update_claim_does_not_block_a_separate_create(): void
+    {
+        $registered = $this->create();
+        $createdDuringUpdate = null;
+        $this->fakeHttp(function (Request $request) use (&$createdDuringUpdate) {
+            if ($request->method() === 'PUT') {
+                $createdDuringUpdate = app(ProviderBeneficiaryManager::class)->createForUser($this->provider, $this->owner,
+                    [...$this->payload(), 'account_number' => '999999999']);
+            }
+            return $this->response($request);
+        });
+        $updated = app(ProviderBeneficiaryManager::class)->updateForUser($this->provider, $registered,
+            fn (Beneficiary $candidate) => $candidate->fill(['email' => 'updated@example.test']));
+        $this->assertInstanceOf(Beneficiary::class, $createdDuringUpdate);
+        $this->assertSame('active', $createdDuringUpdate->status);
+        $this->assertSame('updated@example.test', $updated->email);
+        $this->assertSame(3, BeneficiaryOperation::query()->where('state', 'succeeded')->count());
+    }
+
+    public function test_pending_create_on_update_fences_competing_create_in_real_postgres_sessions(): void
+    {
+        $placeholder = $this->owner->beneficiaries()->create([...$this->payload(), 'status' => 'pending']);
+        $race = (new PostgresLockRace)->run(
+            function (PostgresLockRace $race) use ($placeholder): int {
+                $race->pauseAfterLock('users');
+                $this->fakeHttp(function (Request $request) use ($race) {
+                    if ($request->method() === 'GET') {
+                        $operation = BeneficiaryOperation::query()->sole();
+                        $this->assertSame('update', $operation->action);
+                        $this->assertEmpty($operation->dispatch_steps);
+                        $race->await('competitor-done', 1);
+                    } else {
+                        $race->recordWire(BeneficiaryOperation::query()->sole()->request_id);
+                    }
+                    return $this->response($request);
+                });
+                return app(ProviderBeneficiaryManager::class)->updateBeneficiary($this->provider, $placeholder)->id;
+            },
+            function (PostgresLockRace $race): string {
+                $race->await('locked', 0);
+                $this->fakeHttp(function (Request $request) use ($race) {
+                    $race->recordWire('unexpected-competing-request');
+                    throw new RuntimeException('Competing create reached provider I/O.');
+                });
+                try {
+                    $this->create();
+                    throw new RuntimeException('Preflight create-on-update claim was ignored.');
+                } catch (BeneficiaryOperationConflict) {
+                    return 'conflict';
+                } finally {
+                    $race->signal('competitor-done');
+                }
+            },
+            function (PostgresLockRace $race, Connection $observer, array $pids): void {
+                $race->await('locked', 0);
+                $this->assertStringContainsString('users', $race->waitForBlock($observer, $pids[1], $pids[0])['query']);
+                $race->signal('continue');
+            },
+        );
+        $this->assertCleanRace($race);
+        $this->assertSame('conflict', $race['workers'][1]['value']);
+        $this->assertCount(1, $race['wire']);
+        $this->assertSame($placeholder->id, $race['workers'][0]['value']);
+        $this->assertSame('succeeded', BeneficiaryOperation::query()->sole()->state);
+        $this->assertSame(1, Beneficiary::query()->count());
+    }
+
+    private function ambiguousBankAccount(bool $legacy = false): BeneficiaryOperation
+    {
+        if ($legacy) {
+            $account = $this->owner->providerAccounts()->where('provider_id', $this->provider->id)->firstOrFail();
+            $account->forceFill(['created_at' => now()->subMinutes(2), 'customer_id_verified_at' => now()->subMinute(),
+                'updated_at' => now()->subMinute()])->save();
+            $state = app(NiumAuthenticatedStateProjector::class)->auditState($account->fresh());
+            $audit = new AuditLog(['user_id' => $this->owner->id, 'action' => 'provider_account.nium_state_changed',
+                'entity_type' => 'user_provider_account', 'entity_id' => (string) $account->id,
+                'old_data' => ['security_conflict' => false],
+                'new_data' => [...$state, 'source' => 'nium_v5_customer_create_response']]);
+            $audit->created_at = now()->subSeconds(30);
+            $audit->save();
+        }
+        $this->fakeHttp(fn (Request $request) => $request->method() === 'GET' ? $this->response($request)
+            : Http::response(['errors' => ['Unverified rejection']], 400, ['x-request-id' => $request->header('x-request-id')[0]]));
+        try { $this->create(); $this->fail('Unverified 400 was accepted.'); } catch (NiumBeneficiaryWriteException) {}
+        $operation = BeneficiaryOperation::query()->where('state', 'ambiguous')->sole();
+        if ($legacy) {
+            // Synthetic pre-hotfix fixture: no identity reservation, and failure
+            // metadata has changed the row since the original claim baseline.
+            $receipt = $operation->receipt;
+            $originalBaseline = $receipt['create_identity']['binding']['baseline_hash'];
+            unset($receipt['create_identity']);
+            $operation->update(['receipt' => $receipt, 'baseline_hash' => $originalBaseline]);
+        }
+        $this->fakeHttp(fn (Request $request) => $this->response($request));
+        return $operation->fresh();
+    }
+
+    public static function independentBankCases(): array
+    {
+        return ['reserved SWIFT' => [false, 'SWIFT'], 'legacy SWIFT' => [true, 'SWIFT'],
+            'reserved LOCAL' => [false, 'LOCAL'], 'legacy LOCAL' => [true, 'LOCAL']];
+    }
+
+    #[DataProvider('independentBankCases')]
+    public function test_ambiguous_hk_usd_swift_account_a_allows_independent_bank_account_b_without_altering_a(bool $legacy, string $method): void
+    {
+        config(['services.nium.supported_corridors' => [...config('services.nium.supported_corridors'),
+            ['destinationCountry' => 'HK', 'destinationCurrency' => 'USD', 'payoutMethod' => 'LOCAL',
+                'beneficiaryAccountType' => 'CORPORATE', 'customerType' => 'CORPORATE', 'routingCodeType' => ['SWIFT']]]]);
+        $operationA = $this->ambiguousBankAccount($legacy);
+        $history = $operationA->getAttributes();
+        $rowA = Beneficiary::query()->findOrFail($operationA->beneficiary_id)->getAttributes();
+        $logA = ApiRequestLog::query()->where('request_headers->x-request-id', $operationA->request_id)->sole();
+        $logBefore = $logA->getAttributes();
+        $exchange = $logA->niumExchangeEvidence;
+        $exchangeBefore = $exchange->getAttributes();
+        $payloadB = [...$this->payload(), 'account_number' => '9988776655', 'swift_bic' => 'SCBLHKHH',
+            'raw_data' => ['nium' => ['payoutMethod' => $method]]];
+        $beneficiaryB = app(ProviderBeneficiaryManager::class)->createForUser($this->provider, $this->owner, $payloadB);
+        $this->assertSame('active', $beneficiaryB->status);
+        $this->assertNotEmpty($beneficiaryB->external_beneficiary_id);
+        $operationB = BeneficiaryOperation::query()->where('beneficiary_id', $beneficiaryB->id)->sole();
+        $this->assertSame('succeeded', $operationB->state);
+        $this->assertSame($history, $operationA->fresh()->getAttributes());
+        $this->assertSame('ambiguous', $operationA->fresh()->state);
+        $this->assertSame($operationA->beneficiary_id, $operationA->fresh()->active_beneficiary_id);
+        $this->assertSame($rowA, Beneficiary::query()->findOrFail($operationA->beneficiary_id)->getAttributes());
+        $this->assertSame($logBefore, $logA->fresh()->getAttributes());
+        $this->assertSame($exchangeBefore, $exchange->fresh()->getAttributes());
+        $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST' && ($request->data()['beneficiaryAccountNumber'] ?? null) === '9988776655'));
+        $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST' && ($request->data()['beneficiaryAccountNumber'] ?? null) === '123456789'));
+        $this->assertCount(2, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+    }
+
+    public static function missingCreateIdentityEvidence(): array
+    {
+        return array_map(fn ($kind) => [$kind], ['missing_body', 'body_hash', 'header_hash', 'request_id', 'generation', 'customer_scope', 'legacy_history_missing', 'duplicate_json', 'unsupported_method']);
+    }
+
+    #[DataProvider('missingCreateIdentityEvidence')]
+    public function test_independent_looking_account_fails_closed_when_original_identity_evidence_is_missing_or_invalid(string $kind): void
+    {
+        $operation = $this->ambiguousBankAccount($kind !== 'generation' && $kind !== 'customer_scope');
+        $log = ApiRequestLog::query()->where('request_headers->x-request-id', $operation->request_id)->sole();
+        $exchange = $log->niumExchangeEvidence;
+        if ($kind === 'missing_body') $exchange->update(['raw_request_body' => null]);
+        if ($kind === 'body_hash') $exchange->update(['request_body_sha256' => str_repeat('0', 64)]);
+        if ($kind === 'header_hash') $exchange->update(['request_headers_sha256' => str_repeat('0', 64)]);
+        if ($kind === 'request_id') $log->update(['request_headers' => ['x-request-id' => (string) Str::uuid()]]);
+        if ($kind === 'generation') {
+            $receipt = $operation->receipt;
+            $receipt['create_identity']['binding']['generation']++;
+            $operation->update(['receipt' => $receipt]);
+        }
+        if ($kind === 'customer_scope') $this->owner->providerAccounts()->where('provider_id', $this->provider->id)->update(['external_customer_id' => 'different-customer']);
+        if ($kind === 'legacy_history_missing') AuditLog::query()->where('entity_type', 'user_provider_account')->delete();
+        if ($kind === 'duplicate_json' || $kind === 'unsupported_method') {
+            $body = $exchange->raw_request_body;
+            $body = $kind === 'duplicate_json'
+                ? '{"beneficiaryAccountNumber":"9988776655",'.substr($body, 1)
+                : substr($body, 0, -1).',"proxyType":"EMAIL","proxyValue":"private@example.test"}';
+            $exchange->update(['raw_request_body' => $body, 'request_byte_length' => strlen($body), 'request_body_sha256' => hash('sha256', $body)]);
+        }
+        $history = $operation->fresh()->getAttributes();
+        $sent = count(Http::recorded());
+        try {
+            app(ProviderBeneficiaryManager::class)->createForUser($this->provider, $this->owner, [...$this->payload(), 'account_number' => '9988776655']);
+            $this->fail('Unverified original receiving-account identity permitted admission.');
+        } catch (BeneficiaryOperationConflict) {}
+        $this->assertSame($history, $operation->fresh()->getAttributes());
+        $this->assertCount($sent, Http::recorded());
+        $this->assertSame(1, Beneficiary::query()->count());
+    }
+
+    public function test_effective_request_override_and_final_authorization_use_the_scoped_identity(): void
+    {
+        $operationA = $this->ambiguousBankAccount();
+        $history = $operationA->getAttributes();
+        $manager = app(ProviderBeneficiaryManager::class);
+        try {
+            $manager->createForUser($this->provider, $this->owner, [...$this->payload(), 'account_number' => '9988776655',
+                'raw_data' => ['nium' => ['request' => ['beneficiaryAccountNumber' => '123456789']]]]);
+            $this->fail('A local account-number column concealed an effective same-account override.');
+        } catch (BeneficiaryOperationConflict) {}
+        $created = $manager->createForUser($this->provider, $this->owner, [...$this->payload(),
+            'raw_data' => ['nium' => ['request' => ['beneficiaryAccountNumber' => '9988776655']]]]);
+        $this->assertSame('active', $created->status);
+        $payloadA = app(NiumBeneficiaryService::class)->receivingAccountBinding(new Beneficiary($this->payload()));
+        $sent = count(Http::recorded());
+        try {
+            app(BeneficiaryOperationService::class)->create($this->owner, $this->provider, [...$this->payload(), 'account_number' => '8877665544'],
+                function (Beneficiary $snapshot) use ($payloadA): void {
+                    BeneficiaryOperationService::beginMutation($snapshot, 'create', $payloadA);
+                    $this->fail('Final authorization admitted a conflicting actual payload.');
+                });
+            $this->fail('Conflicting final payload was accepted.');
+        } catch (BeneficiaryOperationConflict) {}
+        $this->assertSame($history, $operationA->fresh()->getAttributes());
+        $this->assertCount($sent, Http::recorded());
+        $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST' && ($request->data()['beneficiaryAccountNumber'] ?? null) === '9988776655'));
+    }
+
+    public function test_create_on_update_uses_the_prepared_independent_account_and_still_blocks_account_a(): void
+    {
+        $operationA = $this->ambiguousBankAccount();
+        $history = $operationA->getAttributes();
+        $placeholder = $this->owner->beneficiaries()->create([...$this->payload(), 'status' => 'pending']);
+        $manager = app(ProviderBeneficiaryManager::class);
+        $created = $manager->updateForUser($this->provider, $placeholder,
+            fn (Beneficiary $candidate) => $candidate->fill(['account_number' => '9988776655']));
+        $this->assertSame('active', $created->status);
+        $operationB = BeneficiaryOperation::query()->where('beneficiary_id', $created->id)->sole();
+        $this->assertSame('update', $operationB->action);
+        $this->assertSame(['create' => true], $operationB->dispatch_steps);
+        $other = $this->owner->beneficiaries()->create([...$this->payload(), 'status' => 'pending']);
+        $sent = count(Http::recorded());
+        try {
+            $manager->updateForUser($this->provider, $other, fn (Beneficiary $candidate) => $candidate->fill(['email' => 'changed@example.test']));
+            $this->fail('Create-on-update bypassed unresolved account A.');
+        } catch (BeneficiaryOperationConflict) {}
+        $this->assertCount($sent, Http::recorded());
+        $this->assertSame($history, $operationA->fresh()->getAttributes());
+    }
+
+    public function test_concurrent_independent_accounts_are_both_admitted_in_real_postgres_sessions(): void
+    {
+        $race = (new PostgresLockRace)->run(
+            function (PostgresLockRace $race): int {
+                $race->pauseAfterLock('users');
+                $this->fakeHttp(function (Request $request) use ($race) {
+                    if ($request->method() === 'POST') {
+                        $race->recordWire($request->header('x-request-id')[0]);
+                        $race->await('independent-done', 1);
+                        $this->response($request);
+                        return Http::response(['beneficiaryHashId' => 'recipient-'.$request->header('x-request-id')[0], 'status' => 'ACTIVE']);
+                    }
+                    return $this->response($request);
+                });
+                return $this->create()->id;
+            },
+            function (PostgresLockRace $race): int {
+                $race->await('locked', 0);
+                $this->fakeHttp(function (Request $request) use ($race) {
+                    if ($request->method() === 'POST') {
+                        $race->recordWire($request->header('x-request-id')[0]);
+                        $this->assertSame('9988776655', $request->data()['beneficiaryAccountNumber']);
+                        $this->response($request);
+                        return Http::response(['beneficiaryHashId' => 'recipient-'.$request->header('x-request-id')[0], 'status' => 'ACTIVE']);
+                    }
+                    return $this->response($request);
+                });
+                try {
+                    return app(ProviderBeneficiaryManager::class)->createForUser($this->provider, $this->owner,
+                        [...$this->payload(), 'account_number' => '9988776655'])->id;
+                } finally {
+                    $race->signal('independent-done');
+                }
+            },
+            function (PostgresLockRace $race, Connection $observer, array $pids): void {
+                $race->await('locked', 0);
+                $this->assertStringContainsString('users', $race->waitForBlock($observer, $pids[1], $pids[0])['query']);
+                $race->signal('continue');
+            },
+        );
+        $this->assertCleanRace($race);
+        $this->assertCount(2, $race['wire']);
+        $this->assertCount(2, array_unique(array_column($race['wire'], 'key')));
+        $this->assertSame(2, BeneficiaryOperation::query()->where('state', 'succeeded')->count());
+        $this->assertSame(2, Beneficiary::query()->count());
+        $this->assertSame(2, Beneficiary::query()->pluck('external_beneficiary_id')->unique()->count());
+    }
+
+    public function test_legacy_customer_history_allows_independent_b_after_post_claim_account_sync_without_altering_a(): void
+    {
+        $operation = $this->ambiguousBankAccount(true);
+        $account = $this->owner->providerAccounts()->where('provider_id', $this->provider->id)->sole();
+        $previousState = app(NiumAuthenticatedStateProjector::class)->auditState($account->fresh());
+        $account->forceFill(['account_name' => 'Synchronized account metadata', 'rfi_status' => 'cleared',
+            'provider_status_updated_at' => $operation->created_at->copy()->addDays(6),
+            'updated_at' => $operation->created_at->copy()->addDays(6)])->save();
+        $this->assertTrue($account->fresh()->updated_at->greaterThan($operation->created_at));
+        // A later ordinary state audit retains the exact customer verification epoch.
+        $state = app(NiumAuthenticatedStateProjector::class)->auditState($account->fresh());
+        $audit = new AuditLog(['user_id' => $this->owner->id, 'action' => 'provider_account.nium_state_changed',
+            'entity_type' => 'user_provider_account', 'entity_id' => (string) $account->id,
+            'old_data' => $previousState, 'new_data' => [...$state, 'source' => 'nium_v5_customer_get_response']]);
+        $audit->created_at = $operation->created_at->copy()->addDays(6);
+        $audit->save();
+        $log = ApiRequestLog::query()->where('request_headers->x-request-id', $operation->request_id)->sole();
+        $exchange = $log->niumExchangeEvidence;
+        $row = Beneficiary::query()->findOrFail($operation->beneficiary_id);
+        $before = [$operation->getAttributes(), $row->getAttributes(), $log->getAttributes(), $exchange->getAttributes(),
+            $account->fresh()->getAttributes(), AuditLog::query()->orderBy('id')->get()->map->getAttributes()->all()];
+        $verifier = app(NiumBeneficiaryCreateIdentity::class);
+        $expectations = [...$operation->only(['id', 'user_id', 'provider_id', 'beneficiary_id', 'generation', 'request_id', 'state']),
+            'provider_account_id' => $account->id, 'api_request_log_id' => $log->id, 'evidence_id' => $exchange->id];
+        $this->assertSame(['status' => 'PASS', 'reason' => 'LEGACY_IDENTITY_VERIFIED'], $verifier->inspectLegacy($operation, $expectations));
+        foreach (['provider_account_id', 'api_request_log_id', 'evidence_id', 'generation'] as $field) {
+            $this->assertSame('FAIL', $verifier->inspectLegacy($operation, [...$expectations, $field => $expectations[$field] + 1])['status']);
+        }
+        $created = app(ProviderBeneficiaryManager::class)->createForUser($this->provider, $this->owner,
+            [...$this->payload(), 'account_number' => '9988776655', 'swift_bic' => 'SCBLHKHH']);
+        $this->assertSame('active', $created->status);
+        $this->assertNotEmpty($created->external_beneficiary_id);
+        $this->assertSame('succeeded', BeneficiaryOperation::query()->where('beneficiary_id', $created->id)->sole()->state);
+        $this->assertSame('ambiguous', $operation->fresh()->state);
+        $this->assertSame($before, [$operation->fresh()->getAttributes(), $row->fresh()->getAttributes(),
+            $log->fresh()->getAttributes(), $exchange->fresh()->getAttributes(), $account->fresh()->getAttributes(),
+            AuditLog::query()->orderBy('id')->get()->map->getAttributes()->all()]);
+        $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST'
+            && ($request->data()['beneficiaryAccountNumber'] ?? null) === '9988776655'));
+        $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST'
+            && ($request->data()['beneficiaryAccountNumber'] ?? null) === '123456789'));
+        $this->assertCount(2, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+    }
+
+    public static function legacyCustomerBindingFailures(): array
+    {
+        return [
+            'changed customer' => ['customer_changed', 'HISTORICAL_CUSTOMER_BINDING_MISSING'],
+            'missing history' => ['history_missing', 'HISTORICAL_CUSTOMER_BINDING_MISSING'],
+            'wrong account history' => ['account_mismatch', 'HISTORICAL_CUSTOMER_BINDING_MISSING'],
+            'replacement provider account' => ['replacement_account', 'PROVIDER_ACCOUNT_BINDING_INVALID'],
+            'wrong history owner' => ['audit_user', 'HISTORICAL_CUSTOMER_BINDING_MISSING'],
+            'changed verification epoch' => ['verification_changed', 'CUSTOMER_HISTORY_CONFLICT'],
+            'conflicting transition' => ['conflicting_audit', 'CUSTOMER_HISTORY_CONFLICT'],
+            'explicit rebind' => ['rebind', 'CUSTOMER_HISTORY_CONFLICT'],
+            'corrupted request capture' => ['corrupt_capture', 'REQUEST_CAPTURE_INVALID'],
+            'same account' => ['same_account', 'LEGACY_IDENTITY_VERIFIED'],
+        ];
+    }
+
+    #[DataProvider('legacyCustomerBindingFailures')]
+    public function test_legacy_history_missing_changed_or_conflicting_customer_never_admits_a_duplicate(string $kind, string $reason): void
+    {
+        $operation = $this->ambiguousBankAccount(true);
+        $account = $this->owner->providerAccounts()->where('provider_id', $this->provider->id)->sole();
+        $account->forceFill(['account_name' => 'Ordinary sync', 'updated_at' => $operation->created_at->copy()->addDays(6)])->save();
+        $anchor = AuditLog::query()->where('entity_type', 'user_provider_account')->sole();
+        if ($kind === 'customer_changed') $account->update(['external_customer_id' => 'changed-customer']);
+        if ($kind === 'history_missing') $anchor->delete();
+        if ($kind === 'account_mismatch') $anchor->update(['entity_id' => (string) ($account->id + 100)]);
+        if ($kind === 'replacement_account') {
+            $replacement = $account->replicate();
+            $replacement->external_account_id = 'replacement-wallet';
+            $replacement->created_at = $operation->created_at->copy()->addSecond();
+            $account->delete();
+            $replacement->save();
+            $this->assertNotSame($account->id, $replacement->id);
+        }
+        if ($kind === 'audit_user') $anchor->update(['user_id' => User::factory()->create()->id]);
+        if ($kind === 'verification_changed') $account->update(['customer_id_verified_at' => $operation->created_at->copy()->addSecond()]);
+        if ($kind === 'conflicting_audit' || $kind === 'rebind') {
+            $state = app(NiumAuthenticatedStateProjector::class)->auditState($account->fresh());
+            $audit = new AuditLog(['user_id' => $this->owner->id, 'entity_type' => 'user_provider_account',
+                'entity_id' => (string) $account->id,
+                'action' => $kind === 'rebind' ? 'provider_account.nium_approved_diagnostic_binding' : 'provider_account.nium_state_changed',
+                'old_data' => $state, 'new_data' => [...$state, 'external_customer_id_fingerprint' => str_repeat('0', 16)]]);
+            $audit->created_at = $operation->created_at->copy()->addSecond();
+            $audit->save();
+        }
+        $log = ApiRequestLog::query()->where('request_headers->x-request-id', $operation->request_id)->sole();
+        if ($kind === 'corrupt_capture') $log->niumExchangeEvidence->update(['request_body_sha256' => str_repeat('0', 64)]);
+        $history = $operation->fresh()->getAttributes();
+        $exchange = $log->niumExchangeEvidence->fresh();
+        $exchangeBefore = $exchange->getAttributes();
+        $this->assertSame(['status' => $kind === 'same_account' ? 'PASS' : 'FAIL', 'reason' => $reason],
+            app(NiumBeneficiaryCreateIdentity::class)->inspectLegacy($operation));
+        $sent = count(Http::recorded());
+        try {
+            app(ProviderBeneficiaryManager::class)->createForUser($this->provider, $this->owner,
+                [...$this->payload(), 'account_number' => $kind === 'same_account' ? '123456789' : '9988776655']);
+            $this->fail('Legacy customer/account conflict admitted an unsafe create.');
+        } catch (BeneficiaryOperationConflict) {}
+        $this->assertSame($history, $operation->fresh()->getAttributes());
+        $this->assertSame($exchangeBefore, $exchange->fresh()->getAttributes());
+        $this->assertCount($sent, Http::recorded());
+        $this->assertSame(1, Beneficiary::query()->count());
+    }
+
+    public function test_registered_beneficiary_remains_manageable_while_another_create_is_ambiguous(): void
+    {
+        $registered = $this->create();
+        $this->fakeHttp(fn (Request $request) => $request->method() === 'GET'
+            ? $this->response($request) : Http::response([], 400));
+        try { $this->create(); $this->fail('Unverified rejection was accepted.'); } catch (NiumBeneficiaryWriteException) {}
+        $ambiguous = BeneficiaryOperation::query()->where('state', 'ambiguous')->sole();
+        $history = $ambiguous->getAttributes();
+        $this->fakeHttp(fn (Request $request) => $this->response($request));
+        $manager = app(ProviderBeneficiaryManager::class);
+        $updated = $manager->updateForUser($this->provider, $registered,
+            fn (Beneficiary $candidate) => $candidate->fill(['email' => 'updated@example.test']));
+        $this->assertSame('updated@example.test', $updated->email);
+        $manager->deleteBeneficiary($this->provider, $updated);
+        $this->assertNull($registered->fresh());
+        $this->assertSame($history, $ambiguous->fresh()->getAttributes());
+        $this->assertNotNull(Beneficiary::query()->find($ambiguous->beneficiary_id));
     }
 
     private function assertCleanRace(array $race): void
