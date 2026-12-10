@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Unit;
 
 use App\Services\Nium\DynamicConfirmation\DynamicBeneficiaryDetailsResponse;
+use App\Services\Nium\DynamicConfirmation\DynamicRegistrationBankNameEvidence;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
@@ -263,5 +264,123 @@ final class NiumDynamicBeneficiaryDetailsResponseTest extends TestCase
         $this->expectException(RuntimeException::class);
         DynamicBeneficiaryDetailsResponse::verify($this->response(['address' => 'Synthetic Road']),
             [...$this->registration(), 'beneficiaryAddress' => 'Synthetic Road'], 'synthetic-payee', 'synthetic-client', 'synthetic-customer');
+    }
+
+    /**
+     * Synthetic capability fixture for pure response-validator tests only.
+     * Production evidence construction remains restricted to load().
+     */
+    private function syntheticBankNameEvidence(
+        array $registered,
+        ?string $bankName,
+        string $beneficiary = 'synthetic-payee',
+        string $client = 'synthetic-client',
+        string $customer = 'synthetic-customer'
+    ): DynamicRegistrationBankNameEvidence {
+        $reflection = new \ReflectionClass(
+            DynamicRegistrationBankNameEvidence::class
+        );
+
+        $evidence = $reflection->newInstanceWithoutConstructor();
+
+        $reflection->getConstructor()->invoke(
+            $evidence,
+            $registered,
+            $beneficiary,
+            $client,
+            $customer,
+            $bankName
+        );
+
+        return $evidence;
+    }
+
+    public function test_provider_added_attested_bank_name_preserves_registered_binding(): void
+    {
+        $registered = $this->registration();
+        unset($registered['beneficiaryBankName']);
+
+        $evidence = $this->syntheticBankNameEvidence(
+            $registered,
+            'Synthetic Bank'
+        );
+
+        foreach (['Synthetic Bank', 'SYNTHETIC BANK'] as $name) {
+            $matched = DynamicBeneficiaryDetailsResponse::verify(
+                $this->response(['beneficiaryBankName' => $name]),
+                $registered,
+                'synthetic-payee',
+                'synthetic-client',
+                'synthetic-customer',
+                $evidence
+            );
+
+            $expected = $registered;
+            unset($expected['clientLegalEntity']);
+            ksort($expected, SORT_STRING);
+
+            $this->assertSame(
+                ['beneficiaryHashId' => 'synthetic-payee', ...$expected],
+                $matched
+            );
+
+            $this->assertArrayNotHasKey(
+                'beneficiaryBankName',
+                $matched
+            );
+        }
+    }
+
+    public static function addedBankNameRejections(): array
+    {
+        return [
+            'no attestation' => [null, false, [], 'synthetic-payee'],
+            'attestation without name' => [null, true, [], 'synthetic-payee'],
+            'different bank' => ['Other Bank', true, [], 'synthetic-payee'],
+            'foreign beneficiary' => ['Synthetic Bank', true, [], 'foreign'],
+            'masked bank' => ['Synthetic Bank', true, ['beneficiaryBankName' => '**** Bank'], 'synthetic-payee'],
+            'redacted bank' => ['Synthetic Bank', true, ['beneficiaryBankName' => '[REDACTED]'], 'synthetic-payee'],
+            'wrong type' => ['Synthetic Bank', true, ['beneficiaryBankName' => 123], 'synthetic-payee'],
+            'extra whitespace' => ['Synthetic Bank', true, ['beneficiaryBankName' => ' Synthetic Bank'], 'synthetic-payee'],
+            'mask flag' => ['Synthetic Bank', true, ['accountNumberMasked' => true], 'synthetic-payee'],
+            'extra bank code' => ['Synthetic Bank', true, ['beneficiaryBankCode' => '123'], 'synthetic-payee'],
+            'extra routing' => ['Synthetic Bank', true, ['routingCodeType2' => 'SORT CODE', 'routingCodeValue2' => '123456'], 'synthetic-payee'],
+            'different account' => ['Synthetic Bank', true, ['beneficiaryAccountNumber' => '9999999999'], 'synthetic-payee'],
+            'foreign customer' => ['Synthetic Bank', true, ['customerHashId' => 'foreign'], 'synthetic-payee'],
+            'foreign client' => ['Synthetic Bank', true, ['clientHashId' => 'foreign'], 'synthetic-payee'],
+        ];
+    }
+
+    #[DataProvider('addedBankNameRejections')]
+    public function test_provider_added_bank_name_cannot_bypass_receiving_guards(
+        ?string $attestedName,
+        bool $hasEvidence,
+        array $changes,
+        string $evidenceBeneficiary
+    ): void {
+        $registered = $this->registration();
+        unset($registered['beneficiaryBankName']);
+
+        $evidence = $hasEvidence
+            ? $this->syntheticBankNameEvidence(
+                $registered,
+                $attestedName,
+                $evidenceBeneficiary
+            )
+            : null;
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage(
+            'dynamic_registered_account_customer_scope_unavailable'
+        );
+
+        DynamicBeneficiaryDetailsResponse::verify(
+            $this->response($changes),
+            $registered,
+            'synthetic-payee',
+            'synthetic-client',
+            'synthetic-customer',
+            $evidence
+        );
     }
 }

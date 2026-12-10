@@ -74,9 +74,18 @@ final class DynamicBeneficiaryDetailsResponse
             } elseif ($response[$field] !== $value) self::refuse();
         }
         foreach (self::RECEIVING_FIELDS as $field) {
-            // Absent optional registration inputs may be absent/null at Nium,
-            // but extra non-null receiving instructions are contradictory.
-            if (! array_key_exists($field, $expected) && ($response[$field] ?? null) !== null) self::refuse();
+            if (array_key_exists($field, $expected) || ($response[$field] ?? null) === null) continue;
+
+            // Nium may populate a bank name omitted from the registration request.
+            // Accept only the name attested by the bound registration response.
+            if ($field === 'beneficiaryBankName' && $bankName !== null) {
+                self::identifier($response[$field]);
+                if (mb_convert_case($response[$field], MB_CASE_FOLD, 'UTF-8')
+                    === mb_convert_case($bankName, MB_CASE_FOLD, 'UTF-8')) continue;
+            }
+
+            // All other extra non-null receiving instructions remain contradictory.
+            self::refuse();
         }
         return ['beneficiaryHashId' => $beneficiary, ...$expected];
     }
