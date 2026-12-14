@@ -9,11 +9,13 @@ use App\Domain\Nium\DynamicMultiCurrency\Financial\{FinancialAuthorityRequestV2,
     DynamicPayoutFinancialSemantics as S, FinancialSnapshotV2, PayoutQuoteContext, PayoutRateQuote};
 use App\Domain\Nium\DynamicMultiCurrency\Options\{BeneficiarySnapshot, CustomerAccountScope};
 use App\Domain\Nium\DynamicMultiCurrency\Registry\RevocationStatus;
-use App\Models\{Balance, Beneficiary, NiumDynamicPayoutQuote, User, UserProviderAccount};
+use App\Models\{Balance, Beneficiary, NiumDynamicIntent, NiumDynamicPayoutOutbox, NiumDynamicReservation,
+    NiumDynamicPayoutQuote, User, UserProviderAccount};
 use App\Services\Nium\{NiumDynamicFeeEvidenceService, NiumDynamicPayoutQuoteService, NiumService};
 use App\Services\Wallet\Concurrency\OwnerFirst;
 use DateTimeImmutable;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 
 /** Authenticated acquisition outside locks; short-lived server evidence only inside financial transactions. */
 final class NiumFinancialAuthorityEvidenceSource implements DynamicFinancialAuthorityEvidenceSource
@@ -23,7 +25,27 @@ final class NiumFinancialAuthorityEvidenceSource implements DynamicFinancialAuth
         return DynamicFinancialEvidenceDiagnostics::stage('retained', fn () => $this->load($request, $at));
     }
 
-    private function load(FinancialAuthorityRequestV2 $request, DateTimeImmutable $at): array
+    /** No acquisition or mutation: only a still-unsent committed intent under its owner root. */
+    public function loadForCommittedExecution(FinancialAuthorityRequestV2 $request, DateTimeImmutable $at, string $intentId): array
+    {
+        OwnerFirst::current([$request->scope['owner_id']]);
+        if (DB::transactionLevel() < 1) C::refuse('dynamic_v2_owner_transaction_required');
+        $i = NiumDynamicIntent::query()->useWritePdo()->where('user_id', $request->scope['owner_id'])->findOrFail($intentId);
+        $o = NiumDynamicPayoutOutbox::query()->useWritePdo()->findOrFail($i->financial_outbox_id);
+        $r = NiumDynamicReservation::query()->useWritePdo()->findOrFail($i->financial_reservation_id);
+        if ((int) $i->execution_contract_version !== 2 || $o->intent_id !== $i->id || $r->intent_id !== $i->id
+            || $o->reservation_id !== $r->id || $r->state !== 'held'
+            || ! in_array($o->state, ['held', 'eligible', 'claimed'], true) || $o->attempts !== 0
+            || $o->submission_started_at !== null || $o->provider_reference !== null || $o->exception_code !== null
+            || ($i->confirmed_terms['financial_authority']['request_sha256'] ?? null) !== $request->fingerprint()
+            || C::canonical($i->confirmed_terms['financial_authority']['terms']['scope'] ?? []) !== $request->scope) {
+            C::refuse('dynamic_execution_authority_requires_unsent_intent');
+        }
+        DynamicFinancialExecutionV2Contract::reservationDebit($i);
+        return DynamicFinancialEvidenceDiagnostics::stage('retained', fn () => $this->load($request, $at, true));
+    }
+
+    private function load(FinancialAuthorityRequestV2 $request, DateTimeImmutable $at, bool $committedExecution = false): array
     {
         if (! \Illuminate\Container\Container::getInstance()->bound('config')) C::refuse('dynamic_authority_provider_evidence_incomplete');
         $s = $request->scope;
@@ -106,7 +128,12 @@ final class NiumFinancialAuthorityEvidenceSource implements DynamicFinancialAuth
             C::refuse('dynamic_financial_terms_changed');
         }
         if (! is_array($observations['wallet'] ?? null)) C::refuse('dynamic_authority_provider_evidence_incomplete');
-        app(DynamicPayoutWalletSnapshot::class)->retained($user, $wallet, $account, $observations['wallet']);
+        if ($committedExecution) {
+            // Original sealed observation remains immutable provenance, never current funds authority.
+            app(DynamicPayoutWalletSnapshot::class)->forCommittedExecution($user, $wallet, $account, $observations['wallet']);
+        } else {
+            app(DynamicPayoutWalletSnapshot::class)->retained($user, $wallet, $account, $observations['wallet']);
+        }
         $references = array_column($e['references'], null, 'kind');
         if (($observations['wallet']['response_sha256'] ?? null)
             !== $references['WALLET']['response_sha256']) C::refuse('dynamic_financial_terms_changed');
@@ -164,9 +191,9 @@ final class NiumFinancialAuthorityEvidenceSource implements DynamicFinancialAuth
         DynamicFinancialEvidenceDiagnostics::deadline('validation', $deadline);
         $q = $a['quote'];
         $admission?->assertTotal($q['source_reference_amount']);
-        $resolution = DynamicSourceAmountExecutionContract::check($options['schema_observation'], $beneficiary->currency, $r->mode,
+        $resolution = DynamicFinancialEvidenceDiagnostics::stage('amount_contract', fn () => DynamicSourceAmountExecutionContract::check($options['schema_observation'], $beneficiary->currency, $r->mode,
             ['quoted_principal' => ['currency' => 'USD', 'amount' => $q['source_reference_amount']],
-             'quoted_destination_amount' => ['currency' => $beneficiary->currency, 'amount' => $q['destination_reference_amount']]]);
+             'quoted_destination_amount' => ['currency' => $beneficiary->currency, 'amount' => $q['destination_reference_amount']]]));
         // Existing non-settling validator accepts an internally constructed quote model.
         // It is not persisted, promoted from customer data, or dispatched as a payout.
         $model = new NiumDynamicPayoutQuote;

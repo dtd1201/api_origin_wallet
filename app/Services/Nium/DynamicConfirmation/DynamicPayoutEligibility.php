@@ -489,6 +489,16 @@ final class DynamicPayoutEligibility
                     throw new RuntimeException('dynamic_payout_schema_contract_unavailable');
                 }
             }
+            // Retained AUD/JPY payout schemas add only beneficiary-name formatting.
+            // Recognise that exact non-financial grammar, retaining both branches
+            // for mandatory provider instruction validation; never evaluate a name
+            // or promote this observation to financial authority here.
+            // Retained evidence covers destination-only amount declarations.
+            if (in_array('payout.destinationAmount', $root->required, true)
+                && ! property_exists($root->properties, 'payout.sourceAmount')
+                && self::beneficiaryNameFormattingCondition($condition)) {
+                continue;
+            }
             // Retain only the documented properties/const -> required subset.
             // This recognises structure, never evaluates or satisfies the condition.
             if (array_diff(array_keys(get_object_vars($condition)), ['if', 'then']) !== []
@@ -615,6 +625,50 @@ final class DynamicPayoutEligibility
         foreach ($properties as $property) {
             // JSON Schema nodes are objects or boolean schemas, never scalar defaults.
             if (! ($property instanceof \stdClass) && ! is_bool($property)) return false;
+        }
+        return true;
+    }
+
+    /** Narrow audited grammar from retained payout logs 31322/30235, independent of currency. */
+    private static function beneficiaryNameFormattingCondition(\stdClass $condition): bool
+    {
+        $accountType = 'beneficiary.beneficiary.accountType';
+        $name = 'beneficiary.beneficiary.name';
+        if (count(get_object_vars($condition)) !== 3
+            || array_diff(array_keys(get_object_vars($condition)), ['if', 'then', 'else']) !== []
+            || array_diff(array_keys(get_object_vars($condition->if)), ['required', 'properties']) !== []
+            || ($condition->if->required ?? null) !== [$accountType]
+            || ! (($condition->if->properties ?? null) instanceof \stdClass)
+            || array_keys(get_object_vars($condition->if->properties)) !== [$accountType]
+            || ! ($condition->if->properties->{$accountType} instanceof \stdClass)
+            || get_object_vars($condition->if->properties->{$accountType}) !== ['const' => 'INDIVIDUAL']) {
+            return false;
+        }
+        // These are the two verbatim provider patterns, not locally invented name
+        // rules. A changed pattern/keyword requires new evidence instead of silently
+        // broadening the accepted conditional language. No regex executes here.
+        $patterns = [
+            'then' => <<<'PATTERN'
+^(?=^[A-Za-z0-9\r\n /\-?:().,'&+]{1,140}$) *\S+(?: +\S+)+ *$
+PATTERN,
+            'else' => <<<'PATTERN'
+^[A-Za-z0-9\r\n /\-?:().,'&+]{1,140}$
+PATTERN,
+        ];
+        foreach ($patterns as $branchName => $pattern) {
+            $branch = $condition->{$branchName} ?? null;
+            if (! ($branch instanceof \stdClass) || array_keys(get_object_vars($branch)) !== ['properties']
+                || ! ($branch->properties instanceof \stdClass)
+                || array_keys(get_object_vars($branch->properties)) !== [$name]) {
+                return false;
+            }
+            $constraint = $branch->properties->{$name};
+            if (! ($constraint instanceof \stdClass)
+                || array_diff(array_keys(get_object_vars($constraint)), ['type', 'pattern', 'description']) !== []
+                || ($constraint->type ?? null) !== 'string' || ($constraint->pattern ?? null) !== $pattern
+                || ! is_string($constraint->description ?? null)) {
+                return false;
+            }
         }
         return true;
     }

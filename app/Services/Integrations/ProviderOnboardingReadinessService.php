@@ -4,6 +4,8 @@ namespace App\Services\Integrations;
 
 use App\Models\AuditLog;
 use App\Models\IntegrationProvider;
+use App\Models\KycProfile;
+use App\Services\Kyc\KycRequirementPolicy;
 use App\Models\KycProviderSubmission;
 use App\Models\NiumRfiCase;
 use App\Models\User;
@@ -63,8 +65,14 @@ class ProviderOnboardingReadinessService
             $this->reject($provider, $user, $submission, 'aml_not_clear', 'aml', 'All active AML screenings must be completed and clear before Nium onboarding.');
         }
 
+        $graph = app(KycRequirementPolicy::class)->supersessionGraph($profile);
+        if ($graph['state'] === 'invalid') {
+            $this->reject($provider, $user, $submission, 'invalid_document_supersession', 'kyc_documents', $graph['reason']);
+        }
+        $superseded = $graph['superseded'];
         if ($profile->documents->isEmpty()
-            || $profile->documents->contains(fn ($document) => ! in_array(strtolower((string) $document->status), ['approved', 'verified'], true))) {
+            || $profile->documents->contains(fn ($document) => ! isset($superseded[$document->id])
+                && ! in_array(strtolower((string) $document->status), ['approved', 'verified'], true))) {
             $this->reject($provider, $user, $submission, 'documents_not_approved', 'kyc_documents', 'Required KYC documents must be approved before Nium onboarding.');
         }
 

@@ -25,6 +25,13 @@ final readonly class VerifiedFinancialAuthorityV2
         return new self(FinancialAuthorityV2Contract::canonical($issuer->evaluate($request, $at)));
     }
 
+    /** Recheck original financial evidence and separate live funds; never hydrate a caller document. */
+    public static function issueForCommittedExecutionUsing(DynamicFinancialAuthorityIssuer $issuer,
+        FinancialAuthorityRequestV2 $request, DateTimeImmutable $at, string $intentId): self
+    {
+        return new self(FinancialAuthorityV2Contract::canonical($issuer->evaluateForCommittedExecution($request, $at, $intentId)));
+    }
+
     public function snapshot(): array { return $this->document; }
     public function fingerprint(): string { return FinancialAuthorityV2Contract::hash($this->document); }
     public function scope(): array { return $this->document['terms']['scope']; }

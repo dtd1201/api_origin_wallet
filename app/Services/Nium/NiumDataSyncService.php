@@ -149,7 +149,7 @@ class NiumDataSyncService implements DataSyncProvider
                 // Observation time is not a provider-supplied accounting timestamp.
                 $rawData['provider_balance_as_of'] = $this->value($item, ['asOf', 'as_of', 'updatedAt', 'updated_at']);
                 // This generic parser is not the scoped exact Dynamic observation.
-                unset($rawData['dynamic_authenticated_availability']);
+                $rawData = \App\Services\Nium\DynamicConfirmation\DynamicPayoutWalletSnapshot::invalidatedRaw($rawData);
 
                 Balance::query()->updateOrCreate(
                     [

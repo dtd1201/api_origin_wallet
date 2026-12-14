@@ -47,7 +47,8 @@ class LedgerService
             $this->assertBooks($balance);
             $ledger = \App\Services\Nium\DynamicConfirmation\DynamicReservationLedger::storage($this->add($balance->ledger_balance, $amount));
             $available = \App\Services\Nium\DynamicConfirmation\DynamicReservationLedger::storage($this->add($balance->available_balance, $amount));
-            if (! $balance->update(['ledger_balance' => $ledger, 'available_balance' => $available])) {
+            if (! $balance->update(['ledger_balance' => $ledger, 'available_balance' => $available,
+                'raw_data' => $this->invalidateNiumSnapshot($balance)])) {
                 throw new RuntimeException('nium_funding_books_not_persisted');
             }
             $entry = LedgerEntry::query()->create([
@@ -168,7 +169,7 @@ class LedgerService
                 'ledger_balance' => $newLedger,
                 'reserved_balance' => $newReserved,
                 'as_of' => now(),
-                'raw_data' => $this->withLedgerMetadata($balance->raw_data, [
+                'raw_data' => $this->withLedgerMetadata($this->invalidateNiumSnapshot($balance), [
                     'last_debit_reference' => $reference,
                     'last_debit_transfer_id' => $transfer->id,
                 ]),
@@ -232,7 +233,7 @@ class LedgerService
                 'available_balance' => $newAvailable,
                 'reserved_balance' => $newReserved,
                 'as_of' => now(),
-                'raw_data' => $this->withLedgerMetadata($balance->raw_data, [
+                'raw_data' => $this->withLedgerMetadata($this->invalidateNiumSnapshot($balance), [
                     'last_release_reference' => $reference,
                     'last_release_transfer_id' => $transfer->id,
                 ]),
@@ -581,6 +582,13 @@ class LedgerService
         if (! $transfer->update(['raw_data' => $rawData])) {
             throw new RuntimeException('Transfer wallet receipt was not persisted.');
         }
+    }
+
+    private function invalidateNiumSnapshot(Balance $balance): array
+    {
+        return $balance->provider?->code === 'nium'
+            ? \App\Services\Nium\DynamicConfirmation\DynamicPayoutWalletSnapshot::invalidatedRaw($balance->raw_data ?? [])
+            : ($balance->raw_data ?? []);
     }
 
     private function withLedgerMetadata(?array $rawData, array $metadata): array

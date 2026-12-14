@@ -226,7 +226,8 @@ final class DynamicFinancialV2Accounting
         if ($ledger->isNegative() || $reserved->isNegative() || $available->isNegative()) C::refuse('dynamic_v2_financial_books_inconsistent');
         DynamicPayoutDispatcher::persist($w->forceFill(['ledger_balance' => DynamicReservationLedger::storage((string) $ledger),
             'reserved_balance' => DynamicReservationLedger::storage((string) $reserved),
-            'available_balance' => DynamicReservationLedger::storage((string) $available)]));
+            'available_balance' => DynamicReservationLedger::storage((string) $available),
+            'raw_data' => DynamicPayoutWalletSnapshot::invalidatedRaw($w->raw_data ?? [])]));
     }
     private function entry(NiumDynamicIntent $i, NiumDynamicReservation $r, Balance $w, string $receipt, string $type, string $amount): LedgerEntry
     {

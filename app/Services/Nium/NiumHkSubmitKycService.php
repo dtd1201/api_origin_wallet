@@ -285,6 +285,10 @@ final class NiumHkSubmitKycService
             'entity_type' => $entityType,
             'external_id' => $externalId,
             'reference_id' => $referenceId,
+            'approval_revision' => $entityType === 'applicant'
+                ? (data_get($profile->metadata, 'kyc_approval_revision')
+                    ?? app(\App\Services\Compliance\ComplianceEvidenceService::class)->approvalRevision($account->user, $account->provider))
+                : null,
             'payload' => $this->payloadFactory->build($person, $entityType, $referenceId),
         ];
     }
@@ -336,10 +340,11 @@ final class NiumHkSubmitKycService
         return $applicant ?? throw new RuntimeException('Approved corporate applicant cannot be resolved.');
     }
 
-    private function claim(array $context): bool
+    private function claim(array &$context): bool
     {
-        return OwnerFirst::account($context['account'], function () use ($context): bool {
+        return OwnerFirst::account($context['account'], function () use (&$context): bool {
             $account = UserProviderAccount::query()->whereKey($context['account']->id)->lockForUpdate()->firstOrFail();
+            KycProfile::query()->where('user_id', $account->user_id)->lockForUpdate()->sole();
             $key = $this->attemptKey($account->external_customer_id, $context['entity_type'], $context['external_id']);
             $metadata = (array) $account->metadata;
             if ($context['entity_type'] === 'applicant') {
@@ -358,6 +363,12 @@ final class NiumHkSubmitKycService
                 return false;
             }
 
+            if ($context['entity_type'] === 'applicant') {
+                $evidence = app(\App\Services\Compliance\ComplianceEvidenceService::class);
+                $revision = $context['approval_revision'] ?? $evidence->approvalRevision($account->user, $account->provider);
+                $context['kyc_operation'] = $evidence->reserveOperation((int) $account->user_id, (int) $account->provider_id,
+                    $revision, 'applicant_biometric', $context['reference_id']);
+            }
             data_set($metadata, 'nium_submit_kyc_attempts.'.$key, [
                 'state' => 'submitting',
                 'kyc_mode' => $context['entity_type'] === 'individual_stakeholder' ? 'manual_kyc' : 'biometric_kyc',
@@ -367,6 +378,9 @@ final class NiumHkSubmitKycService
                 'updated_at' => now()->toISOString(),
             ]);
             $account->forceFill(['metadata' => $metadata])->save();
+            if (isset($context['kyc_operation'])) {
+                app(\App\Services\Compliance\ComplianceEvidenceService::class)->dispatchOperation($context['kyc_operation']);
+            }
             return true;
         }, attempts: 3);
     }
@@ -424,6 +438,10 @@ final class NiumHkSubmitKycService
             ], static fn (mixed $value): bool => $value !== null));
             $account->forceFill(['metadata' => $metadata])->save();
         }, attempts: 3);
+        if (isset($context['kyc_operation'])) {
+            app(\App\Services\Compliance\ComplianceEvidenceService::class)->finishOperation($context['kyc_operation'],
+                in_array($state, ['accepted', 'rejected'], true) ? 'completed' : 'unknown');
+        }
     }
 
     private function attemptLog(array $context): ?ApiRequestLog

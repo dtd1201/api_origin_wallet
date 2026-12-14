@@ -5,6 +5,8 @@ namespace App\Services\Nium;
 use App\Models\KycDocument;
 use App\Models\KycProfile;
 use App\Models\KycRelatedPerson;
+use App\Services\Kyc\KycRequirementPolicy;
+use RuntimeException;
 use Illuminate\Support\Collection;
 
 class NiumCustomerDocumentResolver
@@ -33,7 +35,7 @@ class NiumCustomerDocumentResolver
     public function profileDocuments(KycProfile $profile): Collection
     {
         return $this->selected(
-            $profile->documents->whereNull('kyc_related_person_id'),
+            $profile->documents->whereNull('kyc_related_person_id'), $profile,
         )->reject(fn (KycDocument $document): bool => $profile->applicant_type === 'business'
             && strtoupper((string) (($profile->metadata ?? [])['nium_region'] ?? '')) === 'HK'
             && strtolower(trim((string) $document->type)) === 'certificate_of_incorporation');
@@ -44,7 +46,7 @@ class NiumCustomerDocumentResolver
      */
     public function relatedPersonDocuments(KycRelatedPerson $person): Collection
     {
-        return $this->selected($person->documents);
+        return $this->selected($person->documents, $person->kycProfile); 
     }
 
     /**
@@ -55,7 +57,7 @@ class NiumCustomerDocumentResolver
      * @param  Collection<int, KycDocument>  $documents
      * @return Collection<int, KycDocument>
      */
-    private function selected(Collection $documents): Collection
+    private function selected(Collection $documents, KycProfile $profile): Collection
     {
         $approved = $documents
             ->filter(fn (KycDocument $document): bool => in_array(
@@ -63,18 +65,10 @@ class NiumCustomerDocumentResolver
                 ['approved', 'verified'],
                 true,
             ));
-        $supersededIds = $approved
-            ->map(fn (KycDocument $document): mixed => ((array) $document->metadata)['previous_document_id'] ?? null)
-            ->filter(fn (mixed $id): bool => is_numeric($id))
-            ->map(fn (mixed $id): int => (int) $id)
-            ->all();
+        $graph = app(KycRequirementPolicy::class)->supersessionGraph($profile);
+        if ($graph['state'] === 'invalid') throw new RuntimeException($graph['reason']);
 
-        return $approved
-            ->reject(fn (KycDocument $document): bool => in_array(
-                (int) $document->getKey(),
-                $supersededIds,
-                true,
-            ))
+        return $approved->filter(fn (KycDocument $document): bool => isset($graph['effective'][$document->id]))
             ->sortByDesc(fn (KycDocument $document): int => (int) $document->getKey())
             ->unique(fn (KycDocument $document): string => $this->selectionKey($document))
             ->sortBy(fn (KycDocument $document): int => (int) $document->getKey())

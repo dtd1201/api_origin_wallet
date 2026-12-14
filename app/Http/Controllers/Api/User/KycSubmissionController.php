@@ -12,6 +12,8 @@ use App\Models\User;
 use App\Services\Aml\AmlScreeningService;
 use App\Services\Compliance\ComplianceEvidenceService;
 use App\Services\Kyc\BusinessRegistryVerificationService;
+use App\Services\Kyc\KycRequirementPolicy;
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Services\Nium\NiumCurrentBiometricKyc;
 use App\Services\Nium\NiumRegionResolver;
 use App\Support\KycAuditProjection;
@@ -19,7 +21,8 @@ use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -50,8 +53,8 @@ class KycSubmissionController extends Controller
 
         return response()->json([
             'kyc_status' => $user->kyc_status,
-            'kyc_profile' => $user->kycProfile,
-            'kyc_submission' => $user->kycProfile,
+            'kyc_profile' => app(KycRequirementPolicy::class)->project($user->kycProfile),
+            'kyc_submission' => app(KycRequirementPolicy::class)->project($user->kycProfile),
             'biometric_kyc' => $currentBiometricKyc->forUser($user),
             'applicant_kyc' => app(\App\Services\Nium\NiumHkApprovedKycWorkflow::class)->statusFor($user),
         ]);
@@ -75,6 +78,7 @@ class KycSubmissionController extends Controller
             'issued_at' => ['nullable', 'date'],
             'expires_at' => ['nullable', 'date', 'after:today'],
             'metadata' => ['sometimes', 'array'],
+            'metadata.resubmission_requirement_id' => ['sometimes', 'integer', 'min:1'],
         ]);
 
         $correctionId = data_get($validated, 'metadata.correction_id');
@@ -89,6 +93,34 @@ class KycSubmissionController extends Controller
             if (! $correction instanceof KycProfileCorrection) {
                 throw ValidationException::withMessages(['metadata.correction_id' => 'The KYC update request is not open for this customer.']);
             }
+        }
+
+        $requirementBinding = null;
+        if (isset($validated['metadata']['resubmission_requirement_id'])) {
+            if ($correction !== null) {
+                throw ValidationException::withMessages(['metadata' => 'An upload cannot belong to both a requirement and an Identity Correction.']);
+            }
+            if (array_diff(array_keys($validated['metadata']), ['resubmission_requirement_id', 'resubmission_requirement_key', 'document_type']) !== []) {
+                throw ValidationException::withMessages(['metadata' => 'Requirement uploads cannot supply provider or ownership metadata.']);
+            }
+            $requirementBinding = OwnerFirst::users([$user->id], function () use ($user, $validated): array {
+                $profile = $user->kycProfile()->lockForUpdate()->firstOrFail();
+                $profile->load(['documents', 'relatedPersons', 'requirements']);
+                $requirement = $profile->requirements->firstWhere('id', (int) $validated['metadata']['resubmission_requirement_id']);
+                abort_if($requirement === null, 404);
+                $target = $this->openRequirementTarget($profile, $requirement);
+                if ($target['kind'] !== 'document' || $validated['type'] !== $target['document_type']) {
+                    throw ValidationException::withMessages(['type' => 'Upload the document type requested by the reviewer.']);
+                }
+                if ((isset($validated['metadata']['document_type']) && $validated['metadata']['document_type'] !== $target['document_type'])
+                    || (isset($validated['metadata']['resubmission_requirement_key']) && $validated['metadata']['resubmission_requirement_key'] !== $requirement->key)) {
+                    throw ValidationException::withMessages(['metadata' => 'The upload metadata conflicts with this request.']);
+                }
+                return $this->requirementUploadBinding($user, $profile, $requirement, $target);
+            });
+            $validated['subject_type'] = $requirementBinding['document_subject_type'];
+            $validated['metadata'] = ['resubmission_requirement_id' => $requirementBinding['requirement_id'],
+                'related_person_id' => $requirementBinding['related_person_id'], 'document_type' => $requirementBinding['document_type']];
         }
 
         $file = $request->file('file');
@@ -106,7 +138,7 @@ class KycSubmissionController extends Controller
         );
 
         $upload = null;
-        if ($correction instanceof KycProfileCorrection) {
+        if ($correction instanceof KycProfileCorrection || $requirementBinding !== null) {
             $upload = KycDocumentUpload::query()->create([
                 'user_id' => $user->id,
                 'storage_disk' => $disk,
@@ -152,6 +184,14 @@ class KycSubmissionController extends Controller
                 'uploaded_at' => now()->toISOString(),
             ], static fn ($value) => $value !== null && $value !== ''),
         ], static fn ($value) => $value !== null && $value !== '');
+
+        if ($requirementBinding !== null) {
+            $document['metadata']['requirement_upload_receipt'] = Crypt::encryptString(json_encode([
+                'purpose' => 'kyc_requirement_upload', 'binding' => $requirementBinding,
+                'artifact' => app(KycRequirementPolicy::class)->fingerprint($document),
+                'expires_at' => $upload->expires_at->getTimestamp(),
+            ], JSON_THROW_ON_ERROR));
+        }
 
         return response()->json([
             'message' => 'KYC document uploaded successfully.',
@@ -222,6 +262,26 @@ class KycSubmissionController extends Controller
         $this->validateNiumRegionInput($request, $regionResolver);
         $validated = $request->validate($this->rules($request, $user, $regionResolver));
         $this->validatePassportNamePairs($validated);
+        if ($user->kycProfile === null && ($validated['applicant_type'] ?? null) === 'business'
+            && strtoupper((string) data_get($validated, 'metadata.nium_region')) === 'HK'
+            && strtolower((string) data_get($validated, 'metadata.nium_kyc_type')) === 'full') {
+            $people = collect($validated['related_persons'] ?? []);
+            $applicants = $people->filter(fn ($person): bool => ($person['relationship_type'] ?? '') === 'applicant'
+                && (float) ($person['ownership_percentage'] ?? 0) > 0);
+            if ($applicants->isEmpty()) $applicants = $people->filter(fn ($person): bool =>
+                ($person['relationship_type'] ?? '') === 'beneficial_owner' && (float) ($person['ownership_percentage'] ?? 0) > 0);
+            if ($applicants->count() !== 1) {
+                throw ValidationException::withMessages(['related_persons' => 'An unambiguous Applicant is required for the approved HK Manual KYC contract.']);
+            }
+            $addresses = collect($applicants->sole()['documents'] ?? [])->filter(fn ($document): bool =>
+                ($document['type'] ?? '') === 'proof_of_address'
+                && data_get($document, 'metadata.nium_document_type', 'proof_of_address') === 'proof_of_address'
+                && filled($document['file_url'] ?? null));
+            if ($addresses->count() !== 1) {
+                throw ValidationException::withMessages(['related_persons' => 'Upload one residential Proof of Address for the exact Applicant. Business Address Proof cannot substitute.']);
+            }
+        }
+
 
         if ($request->input('applicant_type') === 'business'
             && strtoupper((string) data_get($request->all(), 'metadata.nium_region')) === 'HK') {
@@ -283,8 +343,12 @@ class KycSubmissionController extends Controller
 
         $validated = $this->attachBusinessRegistryVerification($validated, $businessRegistryVerificationService);
 
-        $kycProfile = DB::transaction(function () use ($user, $validated, $amlScreeningService): KycProfile {
-            $existingProfile = $user->kycProfile;
+        $kycProfile = OwnerFirst::users([$user->id], function () use ($user, $validated, $amlScreeningService): KycProfile {
+            $existingProfile = $user->kycProfile()->lockForUpdate()->first();
+            if ($existingProfile !== null) app(ComplianceEvidenceService::class)->assertCorrectionAllowed($existingProfile);
+            if ($existingProfile !== null && app(KycRequirementPolicy::class)->hasActiveAdminRequest($existingProfile)) {
+                throw ValidationException::withMessages(['requirements' => 'Submit the requested corrections individually before replacing the KYC application.']);
+            }
             $existingDocuments = $existingProfile?->documents()->get() ?? collect();
             $existingCompanyDirectors = $existingProfile?->companyDirectors()->get() ?? collect();
             $payload = Arr::only($validated, $this->profileFields());
@@ -326,7 +390,9 @@ class KycSubmissionController extends Controller
 
             foreach ($validated['related_persons'] ?? [] as $index => $relatedPerson) {
                 $relatedPersonDocuments = $relatedPerson['documents'] ?? [];
-                $relatedPerson = $this->normalizeNiumCorporateRelatedPerson($relatedPerson);
+                $relatedPerson = $this->normalizeNiumCorporateRelatedPerson($relatedPerson,
+                    strtoupper((string) data_get($validated, 'metadata.nium_region')) === 'HK'
+                        && strtolower((string) data_get($validated, 'metadata.nium_kyc_type')) === 'full');
                 $existingRelatedPerson = $this->matchExistingRelatedPerson(
                     $existingRelatedPersons,
                     $relatedPerson,
@@ -394,8 +460,8 @@ class KycSubmissionController extends Controller
         return response()->json([
             'message' => 'KYC profile submitted and is pending internal review.',
             'kyc_status' => $user->fresh()->kyc_status,
-            'kyc_profile' => $kycProfile,
-            'kyc_submission' => $kycProfile,
+            'kyc_profile' => app(KycRequirementPolicy::class)->project($kycProfile),
+            'kyc_submission' => app(KycRequirementPolicy::class)->project($kycProfile),
         ], 202);
     }
 
@@ -434,8 +500,13 @@ class KycSubmissionController extends Controller
         return $document;
     }
 
-    private function normalizeNiumCorporateRelatedPerson(array $person): array
+    private function normalizeNiumCorporateRelatedPerson(array $person, bool $preserveSubmittedPositions = false): array
     {
+        // Preserve supplied HK Full roles instead of inventing additional business positions.
+        if ($preserveSubmittedPositions && array_key_exists('positions', (array) ($person['metadata'] ?? []))) {
+            return $person;
+        }
+
         $relationship = strtolower((string) ($person['relationship_type'] ?? ''));
 
         $metadata = (array) ($person['metadata'] ?? []);
@@ -536,130 +607,217 @@ class KycSubmissionController extends Controller
         ]);
         $this->validatePassportNamePairs($validated);
 
-        if (
-            ! array_key_exists('profile', $validated)
-            && ! array_key_exists('related_person', $validated)
-            && ! array_key_exists('document', $validated)
-        ) {
-            throw ValidationException::withMessages([
-                'requirement' => 'Submit updated information or a replacement document for this requirement.',
-            ]);
+        $unexpected = array_diff(array_keys($request->all()), ['note', 'profile', 'related_person', 'document', 'metadata']);
+        if ($unexpected !== [] || array_diff(array_keys($request->input('metadata', [])), ['source', 'requirement_key']) !== []) {
+            throw ValidationException::withMessages(['metadata' => 'Customer input cannot change correction target metadata.']);
         }
 
-        $kycProfile = DB::transaction(function () use ($request, $user, $kycProfile, $requirement, $validated, $complianceEvidenceService): KycProfile {
-            $oldData = $kycProfile->toArray();
-            $profilePayload = Arr::only($validated['profile'] ?? [], $this->profileFields());
-            $relatedPersonPayload = Arr::only($validated['related_person'] ?? [], $this->relatedPersonFields());
-            $documentPayload = Arr::only($validated['document'] ?? [], $this->documentFields());
-            $resubmittedDocument = null;
-            $previousDocument = null;
-
-            if ($profilePayload !== []) {
-                $kycProfile->update($profilePayload);
-            }
-
-            if (($requirement->subject_type === 'related_person') && $requirement->subject_id && $relatedPersonPayload !== []) {
-                $kycProfile->relatedPersons()
-                    ->whereKey($requirement->subject_id)
-                    ->update([
-                        ...$relatedPersonPayload,
-                        'status' => 'submitted',
-                    ]);
-            }
-
-            if ($documentPayload !== []) {
-                if ($requirement->subject_type === 'document' && $requirement->subject_id) {
-                    $previousDocument = $kycProfile->documents()->whereKey($requirement->subject_id)->first();
+        $kycProfile = OwnerFirst::users([$user->id], function () use ($request, $user, $requirement, $validated, $complianceEvidenceService): KycProfile {
+            $kycProfile = $user->kycProfile()->lockForUpdate()->firstOrFail();
+            $kycProfile->load(['documents', 'relatedPersons', 'requirements']);
+            $complianceEvidenceService->assertCorrectionAllowed($kycProfile);
+            $requirement = $kycProfile->requirements()->whereKey($requirement->id)->lockForUpdate()->firstOrFail();
+            $policy = app(KycRequirementPolicy::class);
+            $target = $this->openRequirementTarget($kycProfile, $requirement);
+            $oldStatus = $kycProfile->status;
+            $oldData = KycAuditProjection::profile($kycProfile, $oldStatus, ['requirements.'.$requirement->id]);
+            $expectedPayload = $target['kind'] === 'document' ? 'document' : $target['kind'];
+            foreach (['profile', 'related_person', 'document'] as $section) {
+                if ($section !== $expectedPayload && $request->exists($section)) {
+                    throw ValidationException::withMessages([$section => 'This payload is outside the requested correction scope.']);
                 }
-
-                $metadata = [
-                    ...($documentPayload['metadata'] ?? []),
-                    'resubmission_requirement_id' => $requirement->id,
-                    'resubmission_requirement_key' => $requirement->key,
-                    'previous_document_id' => $previousDocument?->id,
-                    'resubmitted_at' => now()->toISOString(),
-                ];
-
+            }
+            $payload = $validated[$expectedPayload] ?? [];
+            if ($payload === []) {
+                throw ValidationException::withMessages([$expectedPayload => 'Submit the requested correction.']);
+            }
+            $resubmittedDocument = null;
+            if ($target['kind'] === 'document') {
+                if (array_diff(array_keys($request->input('document', [])), $this->documentFields()) !== []) {
+                    throw ValidationException::withMessages(['document' => 'Unsupported document fields.']);
+                }
+                $payload = $this->verifyRequirementDocument($user, $kycProfile, $requirement, $target, $payload);
+                $metadata = $payload['metadata'] ?? [];
+                unset($metadata['requirement_upload_receipt']);
                 $resubmittedDocument = $kycProfile->documents()->create([
-                    ...$documentPayload,
-                    'kyc_related_person_id' => $previousDocument?->kyc_related_person_id
-                        ?: ($requirement->metadata['related_person_id'] ?? null),
+                    ...Arr::only($payload, $this->documentFields()),
+                    'type' => $target['document_type'], 'kyc_related_person_id' => $target['related_person_id'],
                     'status' => 'submitted',
-                    'metadata' => array_filter($metadata, static fn ($value) => $value !== null && $value !== ''),
+                    'metadata' => [...$metadata, 'resubmission_requirement_id' => $requirement->id,
+                        'resubmission_requirement_key' => $requirement->key,
+                        'previous_document_id' => $target['previous_document_id'], 'resubmitted_at' => now()->toISOString()],
+                ]);
+            } else {
+                $raw = $request->input($expectedPayload, []);
+                $paths = array_keys(Arr::dot($raw));
+                if ($paths === [] || array_diff($paths, $target['requested_fields']) !== []) {
+                    throw ValidationException::withMessages([$expectedPayload => 'Only the requested fields may be submitted.']);
+                }
+                if ($target['strict_fields'] && array_diff($target['requested_fields'], $paths) !== []) {
+                    throw ValidationException::withMessages([$expectedPayload => 'All requested fields must be supplied.']);
+                }
+                if (collect(Arr::dot($payload))->every(fn ($value): bool => $value === null || $value === '' || $value === [])) {
+                    throw ValidationException::withMessages([$expectedPayload => 'The requested information must not be empty.']);
+                }
+                if ($target['kind'] === 'related_person') {
+                    $person = $kycProfile->relatedPersons()->whereKey($target['related_person_id'])->firstOrFail();
+                    $metadata = (array) ($person->metadata ?? []);
+                    $incoming = (array) ($payload['metadata'] ?? []);
+                    $rules = [];
+                    foreach (KycRequirementPolicy::CONTACT_FIELDS as $path) {
+                        if (in_array($path, $paths, true)) {
+                            $rules[$path] = ['required', 'string', $path === 'metadata.phone'
+                                ? 'regex:/^\\+[1-9][0-9]{6,14}$/D' : 'regex:/^\\+?[1-9][0-9]{0,2}$/D'];
+                        }
+                    }
+                    Validator::make($payload, $rules)->validate();
+                    if (isset($incoming['mobile_country_code'])) {
+                        $incoming['mobile_country_code'] = ltrim($incoming['mobile_country_code'], '+');
+                    }
+                    $merged = [...$metadata, ...$incoming];
+                    if ($incoming !== [] && filled($merged['phone'] ?? null) && filled($merged['mobile_country_code'] ?? null)
+                        && ! str_starts_with((string) $merged['phone'], '+'.$merged['mobile_country_code'])) {
+                        throw ValidationException::withMessages(['related_person.metadata.phone' => 'The phone must include the supplied mobile country code.']);
+                    }
+                    unset($payload['metadata']);
+                    $person->update([...$payload, 'metadata' => $merged, 'status' => 'submitted']);
+                } else {
+                    $kycProfile->update($payload);
+                }
+            }
+
+            $metadata = (array) ($requirement->metadata ?? []);
+            $legacySubject = [];
+            if ($kycProfile->applicant_type === 'business'
+                && strtoupper((string) data_get($kycProfile->metadata, 'nium_region', $kycProfile->registered_country_code ?? $kycProfile->country_code)) === 'HK'
+                && ! array_key_exists('request_target', $metadata)) {
+                $legacySubject = ['subject_type' => $target['subject_type'], 'subject_id' => $target['subject_id']];
+                $metadata = [...$metadata, 'request_target' => $target,
+                    'document_type' => $target['document_type'], 'related_person_id' => $target['related_person_id']];
+            }
+            $requirement->update(['status' => 'submitted', ...$legacySubject, 'metadata' => [...$metadata,
+                'resubmitted_at' => now()->toISOString(), 'resubmission_note' => $validated['note'] ?? null,
+                'resubmission_count' => ((int) ($metadata['resubmission_count'] ?? 0)) + 1,
+                'resubmitted_document_id' => $resubmittedDocument?->id,
+                'resubmitted_profile_fields' => $target['kind'] === 'profile' ? array_keys($payload) : [],
+                'resubmitted_related_person_fields' => $target['kind'] === 'related_person' ? $paths : [],
+            ]]);
+            $kycProfile->load(['documents', 'relatedPersons', 'requirements']);
+            $evaluation = $policy->evaluate($kycProfile);
+            if ($target['related_person_id'] !== null) {
+                $personBlocked = collect($evaluation['requirements'])->contains(fn ($row): bool => $row['blocking']
+                    && ($row['target']['related_person_id'] ?? null) === $target['related_person_id']);
+                $kycProfile->relatedPersons()->whereKey($target['related_person_id'])->update([
+                    'status' => $personBlocked ? 'needs_more_info' : 'submitted',
                 ]);
             }
-
-            $requirementMetadata = $requirement->metadata ?? [];
-            $requirementMetadata = [
-                ...$requirementMetadata,
-                ...($validated['metadata'] ?? []),
-                'resubmitted_at' => now()->toISOString(),
-                'resubmission_note' => $validated['note'] ?? null,
-                'resubmission_count' => ((int) ($requirementMetadata['resubmission_count'] ?? 0)) + 1,
-                'resubmitted_profile_fields' => array_keys($profilePayload),
-                'resubmitted_related_person_fields' => array_keys($relatedPersonPayload),
-                'resubmitted_document_id' => $resubmittedDocument?->id,
-            ];
-
-            $requirement->update([
-                'status' => 'submitted',
-                'metadata' => array_filter($requirementMetadata, static fn ($value) => $value !== null && $value !== ''),
-            ]);
-
-            $hasOpenRequirements = $kycProfile->requirements()
-                ->where('id', '!=', $requirement->id)
-                ->whereIn('status', ['required', 'needs_more_info', 'rejected'])
-                ->exists();
-
+            $hasOpenRequirements = $evaluation['has_blockers'];
             $kycProfile->update([
                 'status' => $hasOpenRequirements ? 'needs_more_info' : 'submitted',
                 'submitted_at' => $hasOpenRequirements ? $kycProfile->submitted_at : now(),
-                'reviewed_by_user_id' => null,
-                'reviewed_at' => null,
+                'reviewed_by_user_id' => null, 'reviewed_at' => null,
             ]);
-
-            $user->update([
-                'status' => 'pending',
-                'kyc_status' => $hasOpenRequirements ? 'needs_more_info' : 'pending',
-            ]);
-
+            $user->update(['status' => 'pending', 'kyc_status' => $hasOpenRequirements ? 'needs_more_info' : 'pending']);
             $complianceEvidenceService->invalidateNiumSubmission(
-                profile: $kycProfile->fresh(),
-                reason: 'kyc_requirement_resubmitted',
-                actorUserId: $user->id,
-                ipAddress: $request->ip(),
-                userAgent: $request->userAgent(),
+                profile: $kycProfile->fresh(), reason: 'kyc_requirement_resubmitted', actorUserId: $user->id,
+                ipAddress: $request->ip(), userAgent: $request->userAgent(),
             );
-
             AuditLog::query()->create([
-                'user_id' => $user->id,
-                'action' => 'kyc.requirement_resubmitted',
-                'entity_type' => 'kyc_requirement',
-                'entity_id' => (string) $requirement->id,
-                'old_data' => null,
+                'user_id' => $user->id, 'action' => 'kyc.requirement_resubmitted', 'entity_type' => 'kyc_requirement',
+                'entity_id' => (string) $requirement->id, 'old_data' => $oldData,
                 'new_data' => KycAuditProjection::profile(
-                    $kycProfile->fresh(['documents', 'relatedPersons', 'requirements']),
-                    is_array($oldData) ? ($oldData['status'] ?? null) : null,
-                    array_values(array_filter([
-                        ...array_map(fn (string $field): string => 'profile.'.$field, array_keys($profilePayload)),
-                        ...array_map(fn (string $field): string => 'related_person.'.$field, array_keys($relatedPersonPayload)),
-                        'requirements.'.$requirement->id.'.status',
-                        $resubmittedDocument ? 'documents.'.$resubmittedDocument->id : null,
-                    ])),
+                    $kycProfile->fresh(['documents', 'relatedPersons', 'requirements']), $oldStatus,
+                    ['status', 'requirements.'.$requirement->id.'.status',
+                        $resubmittedDocument ? 'documents.'.$resubmittedDocument->id : null],
                 ),
-                'ip_address' => $request->ip(),
-                'user_agent' => Str::limit((string) $request->userAgent(), 1000, ''),
+                'ip_address' => $request->ip(), 'user_agent' => Str::limit((string) $request->userAgent(), 1000, ''),
             ]);
-
-            return $kycProfile->fresh(['documents', 'relatedPersons.documents', 'companyDirectors.documents', 'requirements', 'amlScreenings.matches', 'reviewedBy']);
+            return $kycProfile->fresh(['documents', 'relatedPersons.documents', 'companyDirectors.documents',
+                'requirements', 'amlScreenings.matches', 'reviewedBy']);
         });
 
         return response()->json([
-            'message' => 'KYC requirement resubmitted.',
-            'kyc_status' => $user->fresh()->kyc_status,
-            'kyc_profile' => $kycProfile,
-            'kyc_submission' => $kycProfile,
+            'message' => 'KYC requirement resubmitted.', 'kyc_status' => $user->fresh()->kyc_status,
+            'kyc_profile' => app(KycRequirementPolicy::class)->project($kycProfile),
+            'kyc_submission' => app(KycRequirementPolicy::class)->project($kycProfile),
         ], 202);
+    }
+
+    private function openRequirementTarget(KycProfile $profile, KycRequirement $requirement): array
+    {
+        $policy = app(KycRequirementPolicy::class);
+        $evaluation = $policy->evaluate($profile);
+        if (! in_array($requirement->status, KycRequirementPolicy::OPEN, true)
+            || ! ($evaluation['requirements'][(int) $requirement->id]['actionable'] ?? false)) {
+            throw ValidationException::withMessages(['requirement' => 'This correction is closed, not applicable, or needs an Admin-confirmed target.']);
+        }
+        return $policy->target($profile, $requirement);
+    }
+
+    private function requirementUploadBinding(User $user, KycProfile $profile, KycRequirement $requirement, array $target): array
+    {
+        $person = $profile->relatedPersons->firstWhere('id', $target['related_person_id']);
+        $role = strtolower((string) $person?->relationship_type);
+        $subjectType = $target['related_person_id'] === null ? 'business' : match ($role) {
+            'director', 'authorized_representative' => 'authorized_representative',
+            'ubo', 'beneficial_owner' => 'beneficial_owner',
+            'applicant', 'agent' => $role,
+            default => null,
+        };
+        return [
+            'user_id' => (int) $user->id, 'profile_id' => (int) $profile->id, 'requirement_id' => (int) $requirement->id,
+            'related_person_id' => $target['related_person_id'], 'document_type' => $target['document_type'],
+            'document_subject_type' => $subjectType,
+            'target' => app(KycRequirementPolicy::class)->fingerprint($target),
+            'request_version' => data_get($requirement->metadata, 'request_version') ?? $requirement->updated_at?->toISOString(),
+        ];
+    }
+
+    private function verifyRequirementDocument(User $user, KycProfile $profile, KycRequirement $requirement, array $target, array $document): array
+    {
+        $receipt = data_get($document, 'metadata.requirement_upload_receipt');
+        try {
+            $proof = json_decode(Crypt::decryptString((string) $receipt), true, 32, JSON_THROW_ON_ERROR);
+        } catch (\Throwable) {
+            throw ValidationException::withMessages(['document' => 'Upload a fresh document for this exact request.']);
+        }
+        unset($document['metadata']['requirement_upload_receipt']);
+        $policy = app(KycRequirementPolicy::class);
+        if (($proof['purpose'] ?? null) !== 'kyc_requirement_upload'
+            || ! is_int($proof['expires_at'] ?? null) || $proof['expires_at'] <= now()->getTimestamp()
+            || $policy->fingerprint((array) ($proof['binding'] ?? [])) !== $policy->fingerprint($this->requirementUploadBinding($user, $profile, $requirement, $target))
+            || ($proof['artifact'] ?? null) !== $policy->fingerprint($document)
+            || $document['type'] !== $target['document_type']) {
+            throw ValidationException::withMessages(['document' => 'The upload does not match this correction target or request version.']);
+        }
+        $disk = (string) ($document['storage_disk'] ?? '');
+        $path = (string) ($document['file_path'] ?? '');
+        $upload = KycDocumentUpload::query()->where('storage_disk', $disk)->where('file_path', $path)->lockForUpdate()->first();
+        if ($disk !== (string) config('services.kyc.documents_disk', 'kyc_private')
+            || ! str_starts_with($path, "kyc/{$user->id}/documents/") || str_contains($path, '..') || str_contains($path, chr(92))
+            || $upload === null || (int) $upload->user_id !== (int) $user->id
+            || $upload->kyc_profile_correction_id !== null || $upload->status !== 'uploaded'
+            || $upload->deleted_at !== null || $upload->expires_at === null || ! $upload->expires_at->isFuture()) {
+            throw ValidationException::withMessages(['document' => 'The upload is expired, consumed, or does not belong to this customer.']);
+        }
+        $storage = Storage::disk($disk);
+        if (! $storage->exists($path)) {
+            throw ValidationException::withMessages(['document' => 'The uploaded artifact is missing.']);
+        }
+        $contents = $storage->get($path);
+        $mime = $storage->mimeType($path);
+        $allowed = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'];
+        if ($target['document_type'] === 'selfie_liveness') {
+            $allowed = [...$allowed, 'video/mp4', 'video/quicktime', 'video/webm'];
+        }
+        $hash = hash('sha256', $contents);
+        if (! in_array($mime, $allowed, true) || $mime !== $upload->mime_type || $mime !== ($document['mime_type'] ?? null)
+            || ! hash_equals($hash, (string) $upload->file_hash) || ! hash_equals($hash, (string) ($document['file_hash'] ?? ''))
+            || strlen($contents) !== (int) $upload->file_size || strlen($contents) !== ($document['file_size'] ?? null)) {
+            throw ValidationException::withMessages(['document' => 'The uploaded artifact failed integrity or content-type verification.']);
+        }
+        $upload->update(['status' => 'referenced', 'referenced_at' => now(), 'expires_at' => null]);
+        return $document;
     }
 
     /**

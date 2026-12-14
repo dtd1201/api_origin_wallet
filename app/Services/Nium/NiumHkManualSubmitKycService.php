@@ -38,15 +38,17 @@ final class NiumHkManualSubmitKycService
     ) {}
 
     /** Independent standard entry point, also used by the Admin-approved onboarding continuation. */
-    public function submitApplicantManual(User $user, string $intent, string $idempotencyKey): array
+    public function submitApplicantManual(User $user, string $intent, string $idempotencyKey, ?string $approvalRevision = null): array
     {
         OwnerFirst::outside();
         if ($intent !== 'manual_kyc' || trim($idempotencyKey) === '' || strlen($idempotencyKey) > 200) {
             throw new RuntimeException('Standard Applicant Manual KYC requires explicit manual_kyc intent and a nonempty idempotency key of at most 200 characters.');
         }
         $account = $this->standardManualAccount($user);
-        app(NiumHkApprovedKycMethod::class)->assertApplicantMode($account, 'manual_kyc');
+        $approvalRevision ??= data_get($user->kycProfile?->metadata, 'kyc_approval_revision')
+            ?? app(\App\Services\Compliance\ComplianceEvidenceService::class)->approvalRevision($user, $account->provider);
         app(NiumHkApprovedKycMethod::class)->assertManualInitiated($account);
+        app(NiumHkApprovedKycMethod::class)->assertApplicantMode($account, 'manual_kyc');
         $reference = 'origin-wallet-independent-manual-'.substr(hash('sha256',
             $account->id.'|'.$user->id.'|'.trim($idempotencyKey)), 0, 32);
         $existing = data_get($account->metadata, 'nium_submit_kyc_attempts.'.$this->attemptKey($reference));
@@ -69,8 +71,15 @@ final class NiumHkManualSubmitKycService
             || ! is_string($observedApplicant['referenceId'] ?? null)) {
             throw new RuntimeException('A complete fresh Applicant GET with eligible KYC status is required.');
         }
+        $rawApplicant = $retrievedPayload['applicant'] ?? null;
+        if (is_array($rawApplicant) && array_key_exists('kycMode', $rawApplicant)
+            && (! is_string($rawApplicant['kycMode'])
+                || ! in_array($rawApplicant['kycMode'], ['manual_kyc', 'biometric_kyc'], true))) {
+            throw new RuntimeException('Fresh Applicant KYC mode is unsupported or malformed.');
+        }
         $account = $account->fresh();
         $context = $this->standardManualContext($account, $reference);
+        $context['approval_revision'] = $approvalRevision;
         if ($context['external_id'] !== $observedApplicant['externalId']
             || $context['entity_reference_id'] !== $observedApplicant['referenceId']) {
             throw new RuntimeException('Fresh Manual Applicant identity does not match the owned provider projection.');
@@ -203,17 +212,18 @@ final class NiumHkManualSubmitKycService
         $this->standardManualDocuments($this->standardManualApplicant($account));
     }
 
-    public function prepareApplicantManualDocuments(User $user): array
+    public function prepareApplicantManualDocuments(User $user, ?array $operation = null): array
     {
         OwnerFirst::outside();
+        if ($operation === null) throw new RuntimeException('Standard Manual document preparation requires an approval operation context.');
         $account = $this->standardManualAccount($user);
         app(NiumHkApprovedKycMethod::class)->assertApplicantMode($account, 'manual_kyc');
         [$passport, $address] = $this->standardManualDocuments($this->standardManualApplicant($account));
         $pending = 0;
         foreach ([$passport, $address] as $document) {
-            // This existing preparation method has no correction prerequisite. Its
-            // durable unknown-upload guard and cache lock also protect this path.
-            if ($this->documentPreparation->prepareManualCorrectionDocument($document, $user) === 'PROCESSING') {
+            // Explicit standard context selects the revision-bound upload fence;
+            // correction callers continue without borrowing standard approval authorization.
+            if ($this->documentPreparation->prepareManualCorrectionDocument($document, $user, $operation) === 'PROCESSING') {
                 $pending++;
             }
         }
@@ -524,7 +534,13 @@ final class NiumHkManualSubmitKycService
                 return $retryContext;
             }
 
-            return $this->recoveredContext($account, $person, $entityStates, $idempotencyKey);
+            // Recovery performs a provider GET. Validate first and retain this revision so
+            // a concurrent reapproval cannot authorize work started under an older approval.
+            $revision = app(\App\Services\Compliance\ComplianceEvidenceService::class)
+                ->approvalRevision($account->user, $account->provider);
+
+            return [...$this->recoveredContext($account, $person, $entityStates, $idempotencyKey),
+                'approval_revision' => $revision];
         }
 
         $entity = $entities->sole();
@@ -1501,10 +1517,11 @@ final class NiumHkManualSubmitKycService
         return false;
     }
 
-    private function claim(array $context): ?array
+    private function claim(array &$context): ?array
     {
-        return OwnerFirst::account($context['account'], function () use ($context): ?array {
+        return OwnerFirst::account($context['account'], function () use (&$context): ?array {
             $account = UserProviderAccount::query()->whereKey($context['account']->id)->lockForUpdate()->firstOrFail();
+            KycProfile::query()->where('user_id', $account->user_id)->lockForUpdate()->sole();
             $metadata = (array) $account->metadata;
             $key = $this->attemptKey($context['reference_id']);
             $existing = data_get($metadata, 'nium_submit_kyc_attempts.'.$key);
@@ -1531,6 +1548,13 @@ final class NiumHkManualSubmitKycService
                 app(NiumHkSubmitKycService::class)->assertNoIndependentManualSubmission($account, $context['entity_type']);
             }
 
+            if (! isset($context['correction_id']) && $context['entity_type'] === 'applicant') {
+                $evidence = app(\App\Services\Compliance\ComplianceEvidenceService::class);
+                $revision = $context['approval_revision'] ?? $evidence->approvalRevision($account->user, $account->provider);
+                $context['kyc_operation'] = $evidence->reserveOperation((int) $account->user_id, (int) $account->provider_id,
+                    $revision, ($context['kyc_mode'] ?? 'biometric_kyc') === 'manual_kyc' ? 'applicant_manual' : 'applicant_biometric',
+                    $context['reference_id']);
+            }
             $this->consumeAuthorizationLocked($context);
 
             data_set($metadata, 'nium_submit_kyc_attempts.'.$key, [
@@ -1545,6 +1569,9 @@ final class NiumHkManualSubmitKycService
             ]);
             $account->forceFill(['metadata' => $metadata])->save();
 
+            if (isset($context['kyc_operation'])) {
+                app(\App\Services\Compliance\ComplianceEvidenceService::class)->dispatchOperation($context['kyc_operation']);
+            }
             return null;
         }, attempts: 3);
     }
@@ -1609,6 +1636,10 @@ final class NiumHkManualSubmitKycService
             return $attempt;
         }, attempts: 3);
 
+        if (isset($context['kyc_operation'])) {
+            app(\App\Services\Compliance\ComplianceEvidenceService::class)->finishOperation($context['kyc_operation'],
+                in_array($state, ['accepted', 'rejected'], true) ? 'completed' : 'unknown');
+        }
         return $attempt;
     }
 

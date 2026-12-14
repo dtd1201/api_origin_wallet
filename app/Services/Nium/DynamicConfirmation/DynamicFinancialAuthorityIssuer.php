@@ -28,7 +28,14 @@ final readonly class DynamicFinancialAuthorityIssuer
 
     public function issue(FinancialAuthorityRequestV2 $request, DateTimeImmutable $at): VerifiedFinancialAuthorityV2
     {
-        return VerifiedFinancialAuthorityV2::issueUsing($this, $request, $at);
+        return DynamicFinancialEvidenceDiagnostics::stage('authority', fn () => VerifiedFinancialAuthorityV2::issueUsing($this, $request, $at));
+    }
+
+    public function issueForCommittedExecution(FinancialAuthorityRequestV2 $request, DateTimeImmutable $at,
+        string $intentId): VerifiedFinancialAuthorityV2
+    {
+        return DynamicFinancialEvidenceDiagnostics::stage('authority',
+            fn () => VerifiedFinancialAuthorityV2::issueForCommittedExecutionUsing($this, $request, $at, $intentId));
     }
 
     /** Select acquisition only, never a runtime evidence override or admission switch. */
@@ -37,9 +44,23 @@ final readonly class DynamicFinancialAuthorityIssuer
     /** Internal factory collaboration; a returned array cannot hydrate an authority. */
     public function evaluate(FinancialAuthorityRequestV2 $request, DateTimeImmutable $at): array
     {
+        return $this->evaluateEvidence($request, $at);
+    }
+
+    /** Only the owned Nium retained source supports independently authenticated execution funds. */
+    public function evaluateForCommittedExecution(FinancialAuthorityRequestV2 $request, DateTimeImmutable $at,
+        string $intentId): array
+    {
+        if (! $this->source instanceof NiumFinancialAuthorityEvidenceSource) C::refuse('dynamic_execution_authority_unsupported');
+        return $this->evaluateEvidence($request, $at, $intentId);
+    }
+
+    private function evaluateEvidence(FinancialAuthorityRequestV2 $request, DateTimeImmutable $at, ?string $intentId = null): array
+    {
         if (! in_array($request->scope['payout_rail'], ['LOCAL', 'SWIFT'], true)) C::refuse('dynamic_authority_rail_semantics_unsupported');
         $swift = $request->scope['payout_rail'] === 'SWIFT';
-        $e = C::canonical($this->source->loadAuthenticated($request, $at));
+        $e = C::canonical($intentId === null ? $this->source->loadAuthenticated($request, $at)
+            : $this->source->loadForCommittedExecution($request, $at, $intentId));
         C::keys($e, ['scope', 'request_sha256', 'context', 'quote', 'currency_scales', 'plan', 'fees',
             'complete_fee_ids', 'calculation', 'references', 'valid_until',
             ...(array_key_exists('fee_absence', $e) ? ['fee_absence'] : [])]);

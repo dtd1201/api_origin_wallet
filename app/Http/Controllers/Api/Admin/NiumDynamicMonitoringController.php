@@ -52,7 +52,16 @@ final class NiumDynamicMonitoringController extends Controller
     public function show(string $intent): JsonResponse
     {
         $row = NiumDynamicIntent::query()->findOrFail($intent);
-        return $this->json($this->project([$row])[0]);
+        $result = $this->project([$row])[0];
+        // Reuse canonical detail/correlation and booking rules; historical V1 remains historical.
+        if ((int) $row->execution_contract_version === 2) {
+            $activity = app(\App\Services\Wallet\UnifiedPaymentActivity::class)->detail(request(), 'dynamic:'.$row->id);
+            $result['payment_details'] = $activity['payment_details'];
+            $result['payment_details_admin'] = $activity['payment_details_admin'];
+        } else {
+            $result['payment_details'] = null;
+        }
+        return $this->json($result);
     }
 
     /** Fixed query count per bounded page; Candidates are never queried. */

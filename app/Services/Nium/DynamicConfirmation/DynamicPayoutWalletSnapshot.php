@@ -19,6 +19,25 @@ use RuntimeException;
 /** Authenticated observation time is distinct from provider as-of time. Never imports a float. */
 final class DynamicPayoutWalletSnapshot
 {
+    /** Pure raw-data change; callers persist it atomically with their locked wallet write. */
+    public static function invalidatedRaw(array $raw): array
+    {
+        unset($raw['dynamic_authenticated_availability'], $raw['dynamic_authenticated_availability_sealed']);
+        // An opaque revision catches even net-zero book changes during a GET.
+        $raw['dynamic_availability_revision'] = (string) \Illuminate\Support\Str::uuid();
+        return $raw;
+    }
+
+    private static function revision(array $raw): string
+    {
+        if (! array_key_exists('dynamic_availability_revision', $raw)) return 'unversioned';
+        $revision = $raw['dynamic_availability_revision'];
+        if (! is_string($revision) || ! \Illuminate\Support\Str::isUuid($revision)) {
+            throw new RuntimeException('dynamic_wallet_snapshot_binding_changed');
+        }
+        return $revision;
+    }
+
     public function __construct(private readonly NiumService $nium,
         private readonly NiumProviderAccountStateService $accounts) {}
 
@@ -27,13 +46,14 @@ final class DynamicPayoutWalletSnapshot
     {
         return $this->validated($this->scope($user, $wallet, $account),
             $wallet->raw_data['dynamic_authenticated_availability'] ?? null,
-            $wallet->raw_data['provider_available_balance'] ?? null);
+            $wallet->raw_data['provider_available_balance'] ?? null, self::revision($wallet->raw_data ?? []));
     }
 
     /** Preserve the exact request observation AND all current wallet availability constraints. */
     public function retained(User $user, Balance $wallet, UserProviderAccount $account, array $snapshot): void
     {
-        $this->validated($this->scope($user, $wallet, $account), $snapshot, $snapshot['available'] ?? null);
+        $this->validated($this->scope($user, $wallet, $account), $snapshot, $snapshot['available'] ?? null,
+            self::revision($wallet->raw_data ?? []));
         $available = $this->current($user, $wallet, $account);
         $latest = $wallet->raw_data['dynamic_authenticated_availability'];
         if (self::sameObservation($latest, $snapshot)) return;
@@ -51,11 +71,15 @@ final class DynamicPayoutWalletSnapshot
         }
     }
 
-    private function validated(array $scope, mixed $snapshot, mixed $mirror): string
+    private function validated(array $scope, mixed $snapshot, mixed $mirror, string $revision): string
     {
         DynamicPayoutEnvironment::configured()->assertContract('wallet');
         if (! is_array($snapshot) || ($snapshot['version'] ?? null) !== 'nium-dynamic-authenticated-wallet-v1') {
             throw new RuntimeException('dynamic_wallet_authenticated_snapshot_unavailable');
+        }
+        $snapshotRevision = array_key_exists('local_revision', $snapshot) ? $snapshot['local_revision'] : 'unversioned';
+        if ($snapshotRevision !== $revision) {
+            throw new RuntimeException('dynamic_wallet_snapshot_binding_changed');
         }
         foreach ($scope as $key => $value) {
             if (($snapshot[$key] ?? null) !== $value) {
@@ -89,6 +113,33 @@ final class DynamicPayoutWalletSnapshot
         return $available;
     }
 
+    /** Called only with the original observation decrypted by the trusted financial source.
+     * It validates historical provenance without granting it funds authority. Current funds
+     * require their own valid revision, exact authenticated seal and independent final R guard.
+     */
+    public function forCommittedExecution(User $user, Balance $wallet, UserProviderAccount $account, array $original): void
+    {
+        OwnerFirst::current([$user->id]);
+        $originalRevision = array_key_exists('local_revision', $original) ? $original['local_revision'] : 'unversioned';
+        if (! is_string($originalRevision) || ($originalRevision !== 'unversioned'
+            && ! \Illuminate\Support\Str::isUuid($originalRevision))) {
+            throw new RuntimeException('dynamic_wallet_snapshot_binding_changed');
+        }
+        $this->validated($this->scope($user, $wallet, $account), $original, $original['available'] ?? null, $originalRevision);
+        $this->current($user, $wallet, $account); // Includes J's current local revision and TTL checks.
+        $latest = $wallet->raw_data['dynamic_authenticated_availability'];
+        try {
+            $authenticated = json_decode(\Illuminate\Support\Facades\Crypt::decryptString(
+                $wallet->raw_data['dynamic_authenticated_availability_sealed'] ?? ''), true, 64, JSON_THROW_ON_ERROR);
+        } catch (\Throwable) { throw new RuntimeException('dynamic_financial_terms_changed'); }
+        if (! is_array($authenticated) || ! self::sameObservation($authenticated, $latest)
+            || $latest['requested_at'] < $original['requested_at'] || $latest['observed_at'] < $original['observed_at']) {
+            throw new RuntimeException('dynamic_financial_terms_changed');
+        }
+        // A lower fresh P is allowed only if the unchanged final aggregate obligation guard passes.
+        // Neither this observation nor the old one identifies reflected provider commitments.
+    }
+
     public function refresh(User $user, Balance $wallet, ?string $exceptIntent = null,
         ?NiumDynamicQuoteDiagnostics $diagnostics = null, ?DynamicAcquisitionBudget $budget = null): array
     {
@@ -97,7 +148,9 @@ final class DynamicPayoutWalletSnapshot
         if (DB::transactionLevel() !== 0 || DB::connection()->getPdo()->inTransaction()) {
             throw new RuntimeException('dynamic_wallet_refresh_requires_network_outside_transaction');
         }
+        $wallet = $wallet->fresh();
         $account = $this->accounts->assertEligibleForWallet($user, $wallet);
+        $revision = self::revision($wallet->raw_data ?? []);
         $scope = $this->scope($user, $wallet, $account);
         $credential = $this->credential();
         DynamicPayoutEnvironment::configured()->assertContract('wallet');
@@ -105,8 +158,9 @@ final class DynamicPayoutWalletSnapshot
         $started = now();
         $budget ??= DynamicAcquisitionBudget::start();
         $budget = $budget->boundedBy(DynamicEvidenceValidityPolicy::deadline(DynamicEvidenceKind::Wallet, $started));
-        $assertScope = function () use ($user, $wallet, $account, $scope, $credential): void {
+        $assertScope = function () use ($user, $wallet, $account, $scope, $credential, $revision): void {
             if ($this->scope($user->fresh(), $wallet->fresh(), $account->fresh()) !== $scope
+                || self::revision($wallet->fresh()->raw_data ?? []) !== $revision
                 || ! hash_equals($credential, $this->credential())
                 || $this->accounts->assertEligibleForWallet($user->fresh(), $wallet->fresh())->id !== $account->id) {
                 throw new RuntimeException('dynamic_wallet_snapshot_binding_changed');
@@ -138,18 +192,19 @@ final class DynamicPayoutWalletSnapshot
             || strlen($response->body()) > 1048576) {
             throw new RuntimeException('dynamic_wallet_authenticated_snapshot_unavailable');
         }
-        $snapshot = ['version' => 'nium-dynamic-authenticated-wallet-v1', ...$scope,
+        $snapshot = ['version' => 'nium-dynamic-authenticated-wallet-v1', ...$scope, 'local_revision' => $revision,
             'available' => DynamicWalletResponse::available($response->body(), $scope),
             'requested_at' => $started->toISOString(),
             'observed_at' => now()->toISOString(), 'expires_at' => $started->copy()->addSeconds(DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Wallet))->toISOString(),
             'response_sha256' => hash('sha256', $response->body())];
 
         $diagnostics?->stage('wallet_snapshot_persistence');
-        return OwnerFirst::users([$user->id], function () use ($user, $wallet, $account, $scope, $credential, $snapshot, $exceptIntent): array {
+        return OwnerFirst::users([$user->id], function () use ($user, $wallet, $account, $scope, $credential, $snapshot, $exceptIntent, $revision): array {
             $owner = User::query()->lockForUpdate()->findOrFail($user->id);
             $currentAccount = UserProviderAccount::query()->lockForUpdate()->findOrFail($account->id);
             $current = Balance::query()->lockForUpdate()->findOrFail($wallet->id);
             if ($this->scope($owner, $current, $currentAccount) !== $scope
+                || self::revision($current->raw_data ?? []) !== $revision
                 || ! hash_equals($credential, $this->credential())
                 || $currentAccount->status !== 'active' || $currentAccount->security_conflict_at !== null
                 || now()->greaterThanOrEqualTo($snapshot['expires_at'])) {

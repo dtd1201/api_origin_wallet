@@ -4,6 +4,7 @@ namespace App\Services\Nium;
 
 use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Models\IntegrationProvider;
+use App\Models\KycProviderSubmission;
 use App\Models\User;
 use App\Models\UserProviderAccount;
 use App\Services\Integrations\Contracts\OnboardingProvider;
@@ -15,6 +16,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
 use Throwable;
+use App\Services\Compliance\ComplianceEvidenceService;
 
 class NiumCustomerOnboardingService implements OnboardingProvider
 {
@@ -27,17 +29,21 @@ class NiumCustomerOnboardingService implements OnboardingProvider
         private readonly NiumKycDataValidator $kycDataValidator,
     ) {}
 
-    public function syncUser(IntegrationProvider $provider, User $user): UserProviderAccount
+    public function syncUser(IntegrationProvider $provider, User $user, ?string $approvalRevision = null): UserProviderAccount
     {
         OwnerFirst::outside();
-        return $this->synchronizeUser($provider, $user)['account'];
+        return $this->synchronizeUser($provider, $user, $approvalRevision)['account'];
     }
 
     /**
      * @return array{account: UserProviderAccount, pending_document_count: int}
      */
-    private function synchronizeUser(IntegrationProvider $provider, User $user): array
+    private function synchronizeUser(IntegrationProvider $provider, User $user, ?string $approvalRevision = null): array
     {
+        $evidence = app(ComplianceEvidenceService::class);
+        $approvalRevision ??= data_get($user->kycProfile?->metadata, 'kyc_approval_revision')
+            ?? $evidence->approvalRevision($user, $provider);
+        $user = $user->fresh()->load('kycProfile.documents', 'kycProfile.relatedPersons.documents');
         $this->kycDataValidator->assertSource($user);
         $this->payloadFactory->validateRequiredSourceData($user);
         $providerAccount = $this->provisionProviderAccount($provider, $user);
@@ -52,7 +58,8 @@ class NiumCustomerOnboardingService implements OnboardingProvider
                 ];
             }
 
-            $preparation = $this->documentPreparationService->prepare($user);
+            $preparation = $evidence->performOperation($user, $provider, $approvalRevision,
+                'document_preparation', 'onboarding:'.Str::uuid(), fn (array $operation) => $this->documentPreparationService->prepare($user, $operation));
 
             if (! $preparation['ready']) {
                 return [
@@ -79,7 +86,7 @@ class NiumCustomerOnboardingService implements OnboardingProvider
             } elseif (Arr::get((array) $account->metadata, 'is_resubmission_allowed') === false) {
                 $account = $account->fresh();
             } else {
-                $account = $this->stateService->claimCustomerCreate($account);
+                $account = $this->stateService->claimCustomerCreate($account, $approvalRevision);
 
                 if ($account === null) {
                     return [
@@ -132,9 +139,10 @@ class NiumCustomerOnboardingService implements OnboardingProvider
         IntegrationProvider $provider,
         User $user,
         ?UserProviderAccount $existingProviderAccount = null,
+        ?string $approvalRevision = null,
     ): ProviderOnboardingResult {
         OwnerFirst::outside();
-        $synchronization = $this->synchronizeUser($provider, $user);
+        $synchronization = $this->synchronizeUser($provider, $user, $approvalRevision);
 
         return $this->result(
             $provider,
@@ -176,11 +184,23 @@ class NiumCustomerOnboardingService implements OnboardingProvider
 
     private function createCustomer(UserProviderAccount $providerAccount, User $user): UserProviderAccount
     {
+        $evidence = app(ComplianceEvidenceService::class);
+        $ticket = $providerAccount->getRelation('kycOperationReservation');
         $externalReference = (string) $providerAccount->external_reference;
 
-        $payload = $this->payloadFactory->build($user, $externalReference);
-        $this->kycDataValidator->assertPayload($payload);
-        $response = $this->niumService->post(
+        try {
+            $payload = $this->payloadFactory->build($user, $externalReference);
+            $this->kycDataValidator->assertPayload($payload);
+        } catch (Throwable $exception) {
+            OwnerFirst::users([$providerAccount->user_id], function () use ($evidence, $ticket, $providerAccount): void {
+                $evidence->finishOperation($ticket, 'not_dispatched');
+                $this->stateService->markCustomerCreateRejected($providerAccount);
+            });
+            throw $exception;
+        }
+        $evidence->dispatchOperation($ticket);
+        try {
+            $response = $this->niumService->post(
             path: $this->niumService->path(
                 (string) config('services.nium.customer_create_endpoint'),
                 ['client' => $this->niumService->clientId()],
@@ -189,43 +209,59 @@ class NiumCustomerOnboardingService implements OnboardingProvider
             user: $user,
             operation: 'customer_create',
             externalReference: $externalReference,
-        );
+            );
+        } catch (Throwable $exception) {
+            $evidence->finishOperation($ticket, 'unknown');
+            $this->stateService->markWriteOutcomeUnknown($providerAccount);
+            throw $exception;
+        }
 
         if ($this->errorMapper->isDuplicateExternalId($response)) {
             $lookup = $this->findByExternalReference($providerAccount, $user);
 
             if ($lookup['ambiguous'] || $lookup['customer'] === null) {
+                $evidence->finishOperation($ticket, 'unknown');
                 return $this->stateService->markWriteOutcomeUnknown($providerAccount);
             }
 
-            return $this->applyResolvedCustomer(
+            $resolved = $this->applyResolvedCustomer(
                 $providerAccount,
                 $lookup['customer'],
                 'nium_v5_duplicate_external_id_recovery',
             );
+            $evidence->finishOperation($ticket, 'completed');
+            return $resolved;
         }
 
         if (! $response->successful()) {
-            if ($response->status() >= 400 && $response->status() < 500) {
-                $this->stateService->markCustomerCreateRejected($providerAccount);
-            } else {
-                $this->stateService->markWriteOutcomeUnknown($providerAccount);
-            }
+            OwnerFirst::users([$providerAccount->user_id], function () use ($evidence, $ticket, $providerAccount, $response): void {
+                $definitiveRejection = $response->status() >= 400 && $response->status() < 500
+                    && ! in_array($response->status(), [408, 429], true);
+                $evidence->finishOperation($ticket, $definitiveRejection ? 'completed' : 'unknown');
+                if ($definitiveRejection) {
+                    $this->stateService->markCustomerCreateRejected($providerAccount);
+                } else {
+                    $this->stateService->markWriteOutcomeUnknown($providerAccount);
+                }
+            });
         }
 
         $data = $this->successfulResponse($response, 'Nium V5 customer creation failed.');
 
         if (! filled($data['customerHashId'] ?? null) || ! $this->hasWallet($data)) {
+            $evidence->finishOperation($ticket, 'unknown');
             $this->stateService->markWriteOutcomeUnknown($providerAccount);
 
             throw new RuntimeException('Nium V5 customer response did not include customerHashId and walletHashId.');
         }
 
-        return $this->stateService->applyAuthenticatedState(
+        $resolved = $this->stateService->applyAuthenticatedState(
             $providerAccount->fresh(),
             $data,
             'nium_v5_customer_create_response',
         );
+        $evidence->finishOperation($ticket, 'completed');
+        return $resolved;
     }
 
     public function retrieveCustomer(
@@ -314,11 +350,14 @@ class NiumCustomerOnboardingService implements OnboardingProvider
                 ->firstOrFail();
 
             if (! filled($account->external_reference)) {
-                $account = $this->stateService->applyAuthenticatedState($account, [
-                    'externalId' => (string) Str::uuid(),
-                    'status' => 'pending',
-                    'subStatus' => null,
-                ], 'origin_wallet_nium_v5_submission');
+                // A local correlation ID is not an authenticated provider response.
+                // Keep approval, provider facts and submission timestamps unchanged
+                // until onboarding actually supplies provider evidence.
+                $account->update(['external_reference' => (string) Str::uuid()]);
+                KycProviderSubmission::query()
+                    ->where('user_id', $user->id)
+                    ->where('provider_id', $provider->id)
+                    ->first()?->update(['provider_account_id' => $account->id]);
             }
 
             return $account;

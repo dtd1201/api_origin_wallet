@@ -133,7 +133,8 @@ final class DynamicReservationLedger
             // hold; provider availability continues to constrain future admission.
             $after = $this->bookAvailable($wallet, $reserved)->plus($amount);
             if (! $wallet->update(['available_balance' => self::storage((string) $after),
-                'reserved_balance' => self::storage((string) $remaining)])) {
+                'reserved_balance' => self::storage((string) $remaining),
+                'raw_data' => DynamicPayoutWalletSnapshot::invalidatedRaw($wallet->raw_data ?? [])])) {
                 throw new RuntimeException('dynamic_wallet_release_not_persisted');
             }
 
@@ -220,7 +221,8 @@ final class DynamicReservationLedger
                 throw new RuntimeException('dynamic_settlement_balance_inconsistent');
             }
             DynamicPayoutDispatcher::persist($wallet->forceFill(['reserved_balance' => self::storage((string) $remaining),
-                'ledger_balance' => self::storage((string) $ledger), 'available_balance' => self::storage((string) $available)]));
+                'ledger_balance' => self::storage((string) $ledger), 'available_balance' => self::storage((string) $available),
+                'raw_data' => DynamicPayoutWalletSnapshot::invalidatedRaw($wallet->raw_data ?? [])]));
             $entry = $this->entry($intent, $wallet, $reservation->id, 'debit',
                 (string) $amount->negated()->toScale(8), self::storage((string) $ledger));
             if (! $entry->exists) {

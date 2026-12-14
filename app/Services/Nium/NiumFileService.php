@@ -6,7 +6,11 @@ use App\Exceptions\NiumFileUploadOutcomeUnknownException;
 use App\Models\ApiRequestLog;
 use App\Models\IntegrationProvider;
 use App\Models\KycDocument;
+use App\Models\KycProfile;
+use App\Models\UserProviderAccount;
 use App\Models\User;
+use App\Services\Compliance\ComplianceEvidenceService;
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\DB;
@@ -21,7 +25,36 @@ class NiumFileService
         private readonly NiumApiExchangeEvidenceStore $evidenceStore,
     ) {}
 
-    public function createFile(KycDocument $document, ?User $user = null): array
+    public function createFile(KycDocument $document, ?User $user = null, ?array $operation = null): array
+    {
+        if ($operation !== null) {
+            if ($user === null) throw new RuntimeException('An approved upload requires its bound user.');
+            return $this->createApprovedFile($document, $user, $operation);
+        }
+        $this->assertNoStandardUploadClaim($document);
+        return $this->createLegacyFile($document, $user);
+    }
+
+    private function assertNoStandardUploadClaim(KycDocument $document): void
+    {
+        $profile = $document->kycProfile;
+        if ($profile === null) return;
+        OwnerFirst::users([$profile->user_id], function () use ($profile, $document): void {
+            $submissions = \App\Models\KycProviderSubmission::query()->where('user_id', $profile->user_id)->where('kyc_profile_id', $profile->id)->get();
+            foreach ($submissions as $submission) {
+                foreach ((array) data_get($submission->metadata, 'kyc_operations', []) as $operation) {
+                    if (is_array($operation) && ($operation['operation'] ?? null) === 'document_upload'
+                        && ($operation['document_id'] ?? null) === (int) $document->id
+                        && ($operation['state'] ?? null) !== 'not_dispatched') {
+                        throw new RuntimeException('The document already has a standard upload claim or result requiring reuse/reconciliation.');
+                    }
+                }
+            }
+        });
+    }
+
+    /** Existing Identity Correction and operator upload paths retain their separate authorization. */
+    private function createLegacyFile(KycDocument $document, ?User $user = null): array
     {
         $diskName = trim((string) ($document->storage_disk
             ?: config('services.kyc.documents_disk', 'kyc_private')));
@@ -137,6 +170,288 @@ class NiumFileService
         ])->save();
 
         return $sanitized;
+    }
+
+    private function createApprovedFile(KycDocument $document, User $user, array $parent): array
+    {
+        OwnerFirst::outside();
+        $compliance = app(ComplianceEvidenceService::class);
+        $requestId = (string) Str::uuid();
+        $ticket = $compliance->reserveDocumentUpload($parent, $document, $user, $requestId);
+        $stream = null;
+        $dispatched = false;
+        $localStage = 'file_integrity_validation';
+        try {
+            $document->refresh();
+            if ($this->metadataString($document, 'nium_file_id') !== null) throw new RuntimeException('An uploaded document must be reused, never uploaded again.');
+            $stream = $this->verifiedFileStream($ticket);
+            $localStage = 'request_preparation';
+            $fileName = $this->fileName($document, $ticket['file_path']);
+            $fileType = $this->fileType($document, $ticket['storage_disk'], $ticket['file_path']);
+            $metadata = $this->createMetadata($document, $fileName, $fileType);
+            $url = $this->url((string) config('services.nium.file_create_endpoint'), ['clientHashId' => $this->clientId()]);
+            $headers = $this->headers($requestId);
+            $raw = json_encode(['capture_type' => 'multipart_metadata',
+                'operation' => \Illuminate\Support\Arr::only($ticket, ['token', 'identity', 'parent_token', 'request_id',
+                    'user_id', 'provider_id', 'profile_id', 'submission_id', 'revision', 'account_id',
+                    'document_id', 'document_owner_id', 'document_type', 'environment', 'client_fingerprint']), 'parts' => [
+                ['name' => 'file', 'document_id' => $document->id, 'filename' => $fileName,
+                    'content_type' => $fileType, 'byte_length' => $ticket['file_size'],
+                    'file_sha256' => $ticket['file_hash'], 'contents_included' => false],
+                ['name' => 'metadata', 'content_type' => 'application/json', 'body' => $metadata],
+            ]], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            // Construct the complete pending request before consuming the single-use dispatch token.
+            $pending = Http::timeout((int) config('services.nium.timeout', 30))->acceptJson()->withHeaders($headers)
+                ->attach('file', $stream, $fileName, ['Content-Type' => $fileType])
+                ->attach('metadata', json_encode($metadata, JSON_THROW_ON_ERROR), null, ['Content-Type' => 'application/json']);
+            $localStage = 'dispatch_validation';
+            $ticket = $compliance->dispatchDocumentUpload($ticket, $parent, $document, $user, [
+                'request_body_sha256' => hash('sha256', $raw), 'endpoint_path' => $this->safeEndpointPath($url),
+                'endpoint_fingerprint' => hash('sha256', $url),
+            ]);
+            $dispatched = true;
+            $startedAt = microtime(true);
+            try {
+                $response = $pending->post($url);
+            } catch (ConnectionException $exception) {
+                $this->logConnectionFailure('POST', $url, $requestId, $this->durationMs($startedAt), $user, $document,
+                    $raw, 'multipart/form-data; capture=metadata-only', $headers);
+                throw $exception;
+            }
+            $data = $this->decodedResponse($response);
+            $this->logResponse('POST', $url, $requestId, $this->responseString($data, 'id'), $this->responseString($data, 'state'),
+                $response, $this->durationMs($startedAt), $user, $document, $raw, 'multipart/form-data; capture=metadata-only', $headers);
+            if (! $response->successful()) {
+                // A rejected response is retained, but never treated as permission for an upload retry.
+                throw new NiumFileUploadOutcomeUnknownException('The dispatched file upload requires reconciliation.');
+            }
+            $sanitized = $this->sanitizeCreateResponse($data);
+            if (! Str::isUuid($sanitized['id']) || ! in_array($sanitized['state'] ?? null, ['AVAILABLE', 'PROCESSING'], true)) {
+                throw new NiumFileUploadOutcomeUnknownException('The dispatched file upload returned an unverifiable result.');
+            }
+            OwnerFirst::users([$user->id], function () use ($document, $sanitized, $ticket, $compliance): void {
+                $this->persistApprovedFile($document, $sanitized, $ticket);
+                $compliance->finishOperation($ticket, 'completed');
+            });
+            return $sanitized;
+        } catch (\Throwable $exception) {
+            if ($dispatched) $compliance->finishOperation($ticket, 'unknown');
+            else $compliance->abandonDocumentUpload($ticket, $localStage);
+            throw $exception;
+        } finally {
+            if (is_resource($stream)) fclose($stream);
+        }
+    }
+
+    /** Private snapshot prevents a filesystem change between integrity validation and multipart POST. */
+    private function verifiedFileStream(array $binding): mixed
+    {
+        if (! preg_match('/^[a-f0-9]{64}$/', $binding['file_hash']) || $binding['file_size'] <= 0
+            || $binding['storage_disk'] === '' || $binding['file_path'] === '') throw new RuntimeException('The approved file integrity descriptor is incomplete.');
+        $disk = Storage::disk($binding['storage_disk']);
+        if (! $disk->exists($binding['file_path'])) throw new RuntimeException('The approved document file is missing.');
+        $source = $disk->readStream($binding['file_path']);
+        if (! is_resource($source)) throw new RuntimeException('The approved document file is unreadable.');
+        $copy = fopen('php://temp', 'w+b');
+        try {
+            if (! is_resource($copy) || stream_copy_to_stream($source, $copy) !== $binding['file_size'] || ! rewind($copy)) {
+                throw new RuntimeException('The approved document size changed or cannot be read.');
+            }
+            $hash = hash_init('sha256');
+            $bytes = hash_update_stream($hash, $copy);
+            if ($bytes !== $binding['file_size'] || ! hash_equals($binding['file_hash'], hash_final($hash)) || ! rewind($copy)) {
+                throw new RuntimeException('The approved document integrity check failed.');
+            }
+            return $copy;
+        } catch (\Throwable $exception) {
+            if (is_resource($copy)) fclose($copy);
+            throw $exception;
+        } finally {
+            fclose($source);
+        }
+    }
+
+    public function assertApprovedPreparation(KycDocument $document, User $user, array $parent): void
+    {
+        app(ComplianceEvidenceService::class)->approvedDocumentContext($parent, $document, $user);
+        $document->refresh();
+        $id = $this->metadataString($document, 'nium_file_id');
+        if ($id === null) return;
+        if (! Str::isUuid($id) || KycDocument::query()->where('metadata->nium_file_id', $id)->whereKeyNot($document->id)->exists()) {
+            throw new RuntimeException('The approved document file identity is ambiguous.');
+        }
+        $logs = ApiRequestLog::query()->with('niumExchangeEvidence')->where('provider_id', $parent['provider_id'])
+            ->where('user_id', $user->id)->where('request_body->kyc_document_id', $document->id)
+            ->where('request_method', 'POST')->where('response_body->nium_file_id', $id)->get();
+        if ($logs->count() !== 1 || ! $this->ownedUploadEvidence($logs->sole(), $document, $id)) {
+            throw new RuntimeException('Owned retained upload evidence is required before reusing the file.');
+        }
+        if (data_get($document->metadata, 'nium_file_state') === 'AVAILABLE'
+            && data_get($document->metadata, 'nium_file_recovery_requires_verification') !== true) {
+            $latest = ApiRequestLog::query()->with('niumExchangeEvidence')->where('provider_id', $parent['provider_id'])
+                ->where('user_id', $user->id)->where('request_body->kyc_document_id', $document->id)->latest('id')->first();
+            $detailsPath = $this->safeEndpointPath($this->url((string) config('services.nium.file_details_endpoint'),
+                ['clientHashId' => $this->clientId(), 'fileId' => $id]));
+            $observation = $latest === null ? null : $this->verifiedUploadExchange($latest);
+            if ($latest === null || ! (($latest->request_method === 'POST' && $latest->id === $logs->sole()->id)
+                || ($latest->request_method === 'GET' && $latest->request_url === $detailsPath))
+                || ($observation['response']['id'] ?? null) !== $id || ($observation['response']['state'] ?? null) !== 'AVAILABLE') {
+                throw new RuntimeException('The latest retained file observation does not prove availability.');
+            }
+        }
+    }
+
+    /** Called under OwnerFirst; no provider request, no retry, and no new approval evidence. */
+    public function recoverApprovedUpload(array $operation, KycProfile $profile): ?int
+    {
+        OwnerFirst::current([$profile->user_id]);
+        // Malformed durable bindings are reconciliation holds, never candidate recovery inputs.
+        foreach (['token', 'request_id', 'parent_token', 'revision'] as $key) {
+            if (! is_string($operation[$key] ?? null) || ! Str::isUuid($operation[$key])) return null;
+        }
+        foreach (['user_id', 'provider_id', 'profile_id', 'submission_id', 'account_id', 'document_id', 'file_size'] as $key) {
+            if (! is_int($operation[$key] ?? null) || $operation[$key] <= 0) return null;
+        }
+        foreach (['file_hash', 'request_body_sha256', 'endpoint_fingerprint', 'client_fingerprint'] as $key) {
+            if (! is_string($operation[$key] ?? null) || ! preg_match('/^[a-f0-9]{64}$/', $operation[$key])) return null;
+        }
+        foreach (['storage_disk', 'file_path', 'endpoint_path'] as $key) {
+            if (! is_string($operation[$key] ?? null) || $operation[$key] === '') return null;
+        }
+        if (($operation['operation'] ?? null) !== 'document_upload'
+            || ! in_array($operation['state'] ?? null, ['dispatching', 'unknown'], true)
+            || ! array_key_exists('account_reference', $operation)
+            || ($operation['account_reference'] !== null && ! is_string($operation['account_reference']))
+            || ($operation['identity'] ?? null) !== 'document:'.$operation['document_id'].':'.$operation['revision'].':'.$operation['file_hash']) return null;
+        $submission = \App\Models\KycProviderSubmission::query()->whereKey($operation['submission_id'])->where('user_id', $profile->user_id)
+            ->where('provider_id', $operation['provider_id'])->where('kyc_profile_id', $profile->id)->first();
+        $parent = data_get($submission?->metadata, 'kyc_operations.'.($operation['parent_token'] ?? ''), []);
+        if (! is_array($parent) || ! is_array($parent['document_ids'] ?? null)
+            || ($parent['document_group_version'] ?? null) !== 1 || ($parent['revision'] ?? null) !== ($operation['revision'] ?? null)
+            || ($parent['account_id'] ?? null) !== ($operation['account_id'] ?? null)
+            || ! in_array($operation['document_id'], $parent['document_ids'] ?? [], true)) return null;
+        $document = $profile->documents()->whereKey($operation['document_id'] ?? 0)->lockForUpdate()->first();
+        if ($document === null || ! $this->matchesFileBinding($document, $operation)
+            || ($operation['user_id'] ?? null) !== (int) $profile->user_id
+            || ($operation['profile_id'] ?? null) !== (int) $profile->id
+            || ($operation['environment'] ?? null) !== (app()->environment('production') ? 'production' : 'sandbox')
+            || ($operation['client_fingerprint'] ?? null) !== hash('sha256', $this->clientId())
+            || ! UserProviderAccount::query()->whereKey($operation['account_id'] ?? 0)->where('user_id', $profile->user_id)
+                ->where('provider_id', $operation['provider_id'])->where('external_reference', $operation['account_reference'])->exists()) return null;
+        $url = $this->url((string) config('services.nium.file_create_endpoint'), ['clientHashId' => $this->clientId()]);
+        if (($operation['endpoint_fingerprint'] ?? null) !== hash('sha256', $url)
+            || ($operation['endpoint_path'] ?? null) !== $this->safeEndpointPath($url)) return null;
+        $logs = ApiRequestLog::query()->with('niumExchangeEvidence')->where('provider_id', $operation['provider_id'])
+            ->where('user_id', $profile->user_id)->where('request_method', 'POST')->where('request_url', $operation['endpoint_path'])
+            ->where('request_body->kyc_document_id', $document->id)->where('request_headers->x-request-id', $operation['request_id'] ?? '')->get();
+        if ($logs->count() !== 1) return null;
+        $log = $logs->sole();
+        $exchange = $this->verifiedUploadExchange($log);
+        $id = $exchange['response']['id'] ?? null;
+        if (! is_array($exchange['request']['operation'] ?? null)) return null;
+        foreach (['token', 'identity', 'parent_token', 'request_id', 'user_id', 'provider_id', 'profile_id',
+            'submission_id', 'revision', 'account_id', 'document_id', 'document_owner_id', 'document_type', 'environment', 'client_fingerprint'] as $key) {
+            if (! array_key_exists($key, $operation) || ! array_key_exists($key, $exchange['request']['operation'] ?? [])
+                || $operation[$key] !== $exchange['request']['operation'][$key]) return null;
+        }
+        if ($exchange === null || ! is_string($id) || ! Str::isUuid($id)
+            || ($operation['request_body_sha256'] ?? null) !== $log->niumExchangeEvidence->request_body_sha256
+            || data_get($exchange, 'request.parts.0.file_sha256') !== $operation['file_hash']
+            || ! $this->ownedUploadEvidence($log, $document, $id)
+            || ! in_array($exchange['response']['state'] ?? null, ['AVAILABLE', 'PROCESSING'], true)) return null;
+        $existingId = $this->metadataString($document, 'nium_file_id');
+        if (($existingId !== null && $existingId !== $id)
+            || KycDocument::query()->where('metadata->nium_file_id', $id)->whereKeyNot($document->id)->exists()) return null;
+        // Re-read the actual owned bytes; document metadata alone cannot establish integrity for recovery.
+        try { $stream = $this->verifiedFileStream($operation); } catch (\Throwable) { return null; }
+        fclose($stream);
+        $this->persistApprovedFile($document, $this->sanitizeCreateResponse($exchange['response']), $operation, true);
+        \App\Models\AuditLog::query()->create(['user_id' => $profile->user_id, 'action' => 'kyc.document_upload.recovered_from_retained_response',
+            'entity_type' => 'kyc_provider_submission', 'entity_id' => (string) $operation['submission_id'],
+            'new_data' => ['document_id' => $document->id, 'token' => $operation['token'], 'request_id' => $operation['request_id'],
+                'api_request_log_id' => $log->id, 'approval_revision' => $operation['revision']]]);
+        return (int) $log->id;
+    }
+
+    private function matchesFileBinding(KycDocument $document, array $operation): bool
+    {
+        $current = ['document_id' => (int) $document->id,
+            'document_owner_id' => $document->kyc_related_person_id === null ? null : (int) $document->kyc_related_person_id,
+            'document_type' => (string) $document->type, 'document_type_override' => data_get($document->metadata, 'nium_document_type'),
+            'storage_disk' => (string) ($document->storage_disk ?: config('services.kyc.documents_disk', 'kyc_private')),
+            'file_path' => (string) $document->file_path, 'file_hash' => (string) $document->file_hash,
+            'file_size' => (int) $document->file_size, 'mime_type' => (string) $document->mime_type,
+            'original_name' => (string) $document->original_name];
+        foreach ($current as $key => $value) if (! array_key_exists($key, $operation) || $operation[$key] !== $value) return false;
+        return (int) $document->kyc_profile_id === ($operation['profile_id'] ?? null);
+    }
+
+    private function persistApprovedFile(KycDocument $document, array $data, array $operation, bool $recovered = false): void
+    {
+        OwnerFirst::current([$operation['user_id']]);
+        $document = KycDocument::query()->whereKey($document->id)->where('kyc_profile_id', $operation['profile_id'])->lockForUpdate()->sole();
+        $id = $this->metadataString($document, 'nium_file_id');
+        if (! $this->matchesFileBinding($document, $operation) || ($id !== null && $id !== $data['id'])
+            || KycDocument::query()->where('metadata->nium_file_id', $data['id'])->whereKeyNot($document->id)->exists()) {
+            throw new RuntimeException('The retained upload conflicts with document ownership or an existing file identifier.');
+        }
+        $metadata = (array) $document->metadata;
+        // Never overwrite a newer polled state when only releasing an interrupted dispatch fence.
+        $document->update(['metadata' => [...$metadata, 'nium_file_id' => $data['id'],
+            'nium_file_state' => $id === null ? $data['state'] : ($metadata['nium_file_state'] ?? $data['state']),
+            'nium_uploaded_at' => $metadata['nium_uploaded_at'] ?? now()->toISOString(),
+            'nium_last_checked_at' => $metadata['nium_last_checked_at'] ?? now()->toISOString(),
+            ...($recovered ? ['nium_file_recovery_requires_verification' => true] : [])]]);
+    }
+
+    private function ownedUploadEvidence(ApiRequestLog $log, KycDocument $document, string $id): bool
+    {
+        $exchange = $this->verifiedUploadExchange($log);
+        $path = $this->safeEndpointPath($this->url((string) config('services.nium.file_create_endpoint'), ['clientHashId' => $this->clientId()]));
+        $parts = collect($exchange['request']['parts'] ?? []);
+        $file = $parts->where('name', 'file')->values();
+        $metadata = $parts->where('name', 'metadata')->values();
+        return $exchange !== null && $log->request_url === $path && $log->request_method === 'POST'
+            && ($exchange['request']['capture_type'] ?? null) === 'multipart_metadata'
+            && $file->count() === 1 && $metadata->count() === 1
+            && data_get($file->first(), 'document_id') === (int) $document->id
+            && data_get($file->first(), 'byte_length') === (int) $document->file_size
+            && (data_get($file->first(), 'file_sha256') === null || data_get($file->first(), 'file_sha256') === (string) $document->file_hash)
+            && data_get($metadata->first(), 'body.documentType') === $this->documentType($document)
+            && data_get($metadata->first(), 'body.isVerified') === true
+            && data_get($metadata->first(), 'body.environment') === (app()->environment('production') ? 'production' : 'sandbox')
+            && ($exchange['response']['id'] ?? null) === $id;
+    }
+
+    private function verifiedUploadExchange(ApiRequestLog $log): ?array
+    {
+        try {
+            $evidence = $log->niumExchangeEvidence;
+            if ($log->is_success !== true || $log->response_status < 200 || $log->response_status >= 300
+                || $evidence?->response_received !== true || $evidence->capture_version !== 1
+                || $evidence->request_method !== $log->request_method || $evidence->request_url !== $log->request_url) return null;
+            $result = [];
+            foreach (['request', 'response'] as $side) {
+                $raw = $evidence->{'raw_'.$side.'_body'};
+                if (! is_string($raw) || strlen($raw) !== $evidence->{$side.'_byte_length'}
+                    || ! is_string($evidence->{$side.'_body_sha256'}) || ! hash_equals($evidence->{$side.'_body_sha256'}, hash('sha256', $raw))) return null;
+                if ($side === 'request' && $raw === '' && $log->request_method === 'GET') {
+                    $result[$side] = [];
+                    continue;
+                }
+                $result[$side] = json_decode($raw, true);
+                if (! is_array($result[$side]) || array_is_list($result[$side])) return null;
+            }
+            $headers = $evidence->request_headers;
+            $requestId = data_get($log->request_headers, 'x-request-id');
+            if (! is_array($headers) || ! is_string($evidence->request_headers_sha256)
+                || ! is_string($requestId) || ! Str::isUuid($requestId)
+                || ! hash_equals($evidence->request_headers_sha256, hash('sha256', json_encode($headers, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)))
+                || data_get($headers, 'x-request-id.0') !== $requestId) return null;
+            return $result;
+        } catch (\Throwable) {
+            return null; // Corrupt encrypted/JSON evidence cannot release a dispatch fence.
+        }
     }
 
     public function fetchFileDetails(string $fileId, ?User $user = null): array

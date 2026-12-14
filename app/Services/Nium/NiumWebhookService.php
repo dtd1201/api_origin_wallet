@@ -445,7 +445,7 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
                     $raw['nium_funding_balance_observation'] = [
                         'wallet_balance' => $walletBalance, 'observed_at' => now()->toISOString(),
                     ];
-                    unset($raw['dynamic_authenticated_availability']);
+                    $raw = \App\Services\Nium\DynamicConfirmation\DynamicPayoutWalletSnapshot::invalidatedRaw($raw);
                     if (! $balance->update(['raw_data' => $raw])) {
                         throw new RuntimeException('Nium funding observation was not persisted.');
                     }
@@ -455,6 +455,7 @@ class NiumWebhookService implements ReprocessesWebhookEvent, WebhookProvider
                     'user_id' => $account->user_id,
                     'available_balance' => $walletBalance,
                     'ledger_balance' => bcadd((string) $walletBalance, (string) $balance->reserved_balance, 8),
+                    'raw_data' => \App\Services\Nium\DynamicConfirmation\DynamicPayoutWalletSnapshot::invalidatedRaw($balance->raw_data ?? []),
                     'as_of' => now(),
                 ]);
 

@@ -5,6 +5,7 @@ namespace App\Services\Nium;
 use App\Models\{ApiRequestLog, AuditLog, KycProfile, KycProviderSubmission, User, UserProviderAccount};
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
+use App\Services\Compliance\ComplianceEvidenceService;
 
 /** Local approval and explicit submission intent; neither changes provider KYC mode. */
 final class NiumHkApprovedKycMethod
@@ -46,7 +47,7 @@ final class NiumHkApprovedKycMethod
             throw ValidationException::withMessages(['applicant_kyc_method' => 'Invalid Applicant KYC method.']);
         }
         try {
-            $method = $this->forUser($userId);
+            $method = $this->methodForApproval($userId);
         } catch (RuntimeException) {
             throw ValidationException::withMessages(['applicant_kyc_method' => 'The persisted approval requires review before this application can be approved again.']);
         }
@@ -68,6 +69,22 @@ final class NiumHkApprovedKycMethod
                 || $this->hasStartedTransport($userId))) {
             throw ValidationException::withMessages(['applicant_kyc_method' => 'An existing approval or started onboarding cannot be converted to Manual KYC.']);
         }
+    }
+
+    /** Approval-only recovery. Read projections and provider entry points retain strict forUser(). */
+    public function methodForApproval(int $userId): ?string
+    {
+        $submission = $this->submission($userId);
+        if ($submission !== null && app(ComplianceEvidenceService::class)->isCorrectionInvalidated($submission)) {
+            app(ComplianceEvidenceService::class)->assertCorrectionReapproval($submission);
+            $method = data_get($submission->metadata, self::FIELD);
+            if ($method !== null && (! in_array($method, ['manual_kyc', 'biometric_kyc'], true)
+                || (int) data_get($submission->metadata, 'approved_applicant_kyc_profile_id') !== (int) $submission->kyc_profile_id)) {
+                throw new RuntimeException('The historical committed method binding requires review.');
+            }
+            return $method;
+        }
+        return $this->forUser($userId);
     }
 
     /** Called inside the existing approval transaction, after the owner/profile lock. */
@@ -137,6 +154,7 @@ final class NiumHkApprovedKycMethod
         return \App\Services\Wallet\Concurrency\OwnerFirst::users([$user->id], function () use ($user, $admin): KycProviderSubmission {
             $submission = $this->submission((int) $user->id);
             $profile = $user->kycProfile()->lockForUpdate()->first();
+            if ($profile !== null) app(ComplianceEvidenceService::class)->recoverUndispatchedOperations($profile, $admin);
             if ($submission === null || $profile === null
                 || (int) $submission->kyc_profile_id !== (int) $profile->id
                 || $submission->reviewed_by_user_id === null || $submission->reviewed_at === null
@@ -150,6 +168,8 @@ final class NiumHkApprovedKycMethod
                 throw new RuntimeException('Manual submission requires an eligible HK Corporate Full application with valid internal approval.');
             }
             $this->forUser((int) $user->id); // Validate any retained method without replacing it.
+            app(ComplianceEvidenceService::class)->approvalRevision($user, $submission->provider);
+            $submission = $submission->fresh();
             if ($this->manualInitiated($submission)) {
                 return $submission; // Keep the original actor, application and logical operation.
             }
@@ -161,7 +181,8 @@ final class NiumHkApprovedKycMethod
             $metadata['applicant_kyc_workflow'] = [
                 ...(array) ($metadata['applicant_kyc_workflow'] ?? []),
                 'admin_initiation' => ['user_id' => (int) $admin->id, 'profile_id' => (int) $profile->id,
-                    'initiated_at' => now()->toISOString()],
+                    'initiated_at' => now()->toISOString(),
+                    'approval_revision' => data_get($submission->metadata, 'kyc_approval.revision')],
                 'state' => 'queued', 'condition' => null,
             ];
             $submission->forceFill(['metadata' => $metadata])->save();
@@ -178,6 +199,8 @@ final class NiumHkApprovedKycMethod
         $marker = data_get($submission->metadata, 'applicant_kyc_workflow.admin_initiation');
         return is_array($marker) && is_int($marker['user_id'] ?? null) && $marker['user_id'] > 0
             && ($marker['profile_id'] ?? null) === (int) $submission->kyc_profile_id
+            && (data_get($submission->metadata, 'kyc_approval.revision') === null
+                || ($marker['approval_revision'] ?? null) === data_get($submission->metadata, 'kyc_approval.revision'))
             && is_string($marker['initiated_at'] ?? null) && $marker['initiated_at'] !== '';
     }
 

@@ -66,34 +66,37 @@ final class NiumDynamicVerifiedPaymentController extends Controller
         }
         try { $instruction = $operation === 'quoteOnly' ? null : new PayoutInstruction($input['instruction']['purpose_code'], $input['instruction']['source_of_funds'], $input['instruction']['comment']); }
         catch (\InvalidArgumentException) { throw ValidationException::withMessages(['instruction' => 'Provide exact nonempty instruction text of at most 255 bytes.']); }
-        try {
-            $result = $operation === 'quoteOnly' ? $this->payments->quoteOnly($user, $input) : $this->payments->$operation($user, $input, $instruction);
-            if ($operation === 'confirm') return $this->json($this->reader->customer($user, $result->id), $result->wasRecentlyCreated ? 201 : 200);
-            return $this->json($result);
-        } catch (ModelNotFoundException|HttpExceptionInterface $e) { throw $e; }
-        catch (Throwable $e) {
-            if ($operation === 'confirm') {
-                try {
-                    $receipt = app(\App\Services\Nium\DynamicConfirmation\DynamicConfirmationAttemptService::class)->outcome($user, $input['client_reference']);
-                    if (($receipt['outcome'] ?? null) === 'DEFINITIVELY_REJECTED'
-                        && hash_equals($receipt['confirmation_request_sha256'], \App\Domain\Nium\DynamicMultiCurrency\Financial\DynamicConfirmationOutcomeContract::digest((int) $user->id, $input))) {
-                        return $this->json($receipt, 409);
-                    }
-                } catch (Throwable) { /* Database/serialization uncertainty remains unresolved. */ }
+        return \App\Services\Nium\DynamicConfirmation\DynamicFinancialEvidenceDiagnostics::invocation($request, $operation, function () use ($user, $input, $instruction, $operation): JsonResponse {
+            try {
+                $result = $operation === 'quoteOnly' ? $this->payments->quoteOnly($user, $input) : $this->payments->$operation($user, $input, $instruction);
+                if ($operation === 'confirm') return $this->json($this->reader->customer($user, $result->id), $result->wasRecentlyCreated ? 201 : 200);
+                return $this->json($result);
+            } catch (ModelNotFoundException|HttpExceptionInterface $e) { throw $e; }
+            catch (Throwable $e) {
+                \App\Services\Nium\DynamicConfirmation\DynamicFinancialEvidenceDiagnostics::report($operation, $e);
+                if ($operation === 'confirm') {
+                    try {
+                        $receipt = app(\App\Services\Nium\DynamicConfirmation\DynamicConfirmationAttemptService::class)->outcome($user, $input['client_reference']);
+                        if (($receipt['outcome'] ?? null) === 'DEFINITIVELY_REJECTED'
+                            && hash_equals($receipt['confirmation_request_sha256'], \App\Domain\Nium\DynamicMultiCurrency\Financial\DynamicConfirmationOutcomeContract::digest((int) $user->id, $input))) {
+                            return $this->json($receipt, 409);
+                        }
+                    } catch (Throwable) { /* Database/serialization uncertainty remains unresolved. */ }
+                }
+                $conflict = ['dynamic_financial_terms_changed','dynamic_confirmation_idempotency_conflict','dynamic_quote_already_consumed',
+                    'dynamic_financial_authority_already_consumed','dynamic_wallet_has_unresolved_payout','dynamic_insufficient_available_funds','dynamic_confirmation_evidence_expired'];
+                $safe = [...$conflict, 'dynamic_authority_provider_evidence_incomplete','dynamic_v2_production_execution_unavailable',
+                    'dynamic_financial_validity_unverified','dynamic_authority_calculation_not_exact','dynamic_amount_not_exactly_representable_in_wallet_ledger',
+                    'dynamic_automatic_dispatch_disabled','dynamic_dispatch_requires_reconciliation'];
+                $safe = [...$safe, 'dynamic_source_budget_fee_unresolved','dynamic_fee_plan_missing','dynamic_fee_plan_ambiguous',
+                    'dynamic_fee_configuration_incomplete','dynamic_fee_records_missing','dynamic_fee_rule_semantics_unverified',
+                    'dynamic_quote_expired','dynamic_quote_amount_precision_unavailable','dynamic_provider_quote_unavailable',
+                    'dynamic_payout_source_amount_contract_unverified','dynamic_payout_destination_amount_contract_unverified'];
+                $reason = in_array($e->getMessage(), $safe, true) ? $e->getMessage() : 'dynamic_verified_payment_unavailable';
+                return $this->json(['contract_version' => $operation === 'quoteOnly' ? 'nium-dynamic-quote-only-v1' : ($input['payout_rail'] === 'SWIFT' ? DynamicVerifiedPaymentApplication::SWIFT_VERSION : DynamicVerifiedPaymentApplication::VERSION), 'status' => 'UNAVAILABLE',
+                    'financial_authority' => 'UNVERIFIED', 'confirmable' => false, 'dispatch' => 'DENIED', 'reason_codes' => [$reason]], in_array($reason,$conflict,true) ? 409 : 503);
             }
-            $conflict = ['dynamic_financial_terms_changed','dynamic_confirmation_idempotency_conflict','dynamic_quote_already_consumed',
-                'dynamic_financial_authority_already_consumed','dynamic_wallet_has_unresolved_payout','dynamic_insufficient_available_funds','dynamic_confirmation_evidence_expired'];
-            $safe = [...$conflict, 'dynamic_authority_provider_evidence_incomplete','dynamic_v2_production_execution_unavailable',
-                'dynamic_financial_validity_unverified','dynamic_authority_calculation_not_exact','dynamic_amount_not_exactly_representable_in_wallet_ledger',
-                'dynamic_automatic_dispatch_disabled','dynamic_dispatch_requires_reconciliation'];
-            $safe = [...$safe, 'dynamic_source_budget_fee_unresolved','dynamic_fee_plan_missing','dynamic_fee_plan_ambiguous',
-                'dynamic_fee_configuration_incomplete','dynamic_fee_records_missing','dynamic_fee_rule_semantics_unverified',
-                'dynamic_quote_expired','dynamic_quote_amount_precision_unavailable','dynamic_provider_quote_unavailable',
-                'dynamic_payout_source_amount_contract_unverified','dynamic_payout_destination_amount_contract_unverified'];
-            $reason = in_array($e->getMessage(), $safe, true) ? $e->getMessage() : 'dynamic_verified_payment_unavailable';
-            return $this->json(['contract_version' => $operation === 'quoteOnly' ? 'nium-dynamic-quote-only-v1' : ($input['payout_rail'] === 'SWIFT' ? DynamicVerifiedPaymentApplication::SWIFT_VERSION : DynamicVerifiedPaymentApplication::VERSION), 'status' => 'UNAVAILABLE',
-                'financial_authority' => 'UNVERIFIED', 'confirmable' => false, 'dispatch' => 'DENIED', 'reason_codes' => [$reason]], in_array($reason,$conflict,true) ? 409 : 503);
-        }
+        });
     }
     private function json(array $body, int $status = 200): JsonResponse
     { return response()->json($body,$status)->header('Cache-Control','private, no-store'); }

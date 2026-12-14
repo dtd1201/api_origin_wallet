@@ -34,16 +34,20 @@ class ContinueNiumCustomerOnboardingJob implements ShouldBeUnique, ShouldQueue
 
     private string $continuationId;
 
+    public ?string $approvalRevision = null;
+
     public function __construct(
         public readonly int $userId,
         public readonly int $providerId,
+        ?string $approvalRevision = null,
     ) {
         $this->continuationId = (string) Str::uuid();
+        $this->approvalRevision = $approvalRevision;
     }
 
     public function uniqueId(): string
     {
-        return $this->userId.':'.$this->providerId;
+        return $this->userId.':'.$this->providerId.':'.($this->approvalRevision ?? 'legacy-unbound');
     }
 
     public function handle(
@@ -60,8 +64,23 @@ class ContinueNiumCustomerOnboardingJob implements ShouldBeUnique, ShouldQueue
                 throw new RuntimeException('Nium onboarding continuation requires the Nium provider.');
             }
 
+            // Old serialized jobs remain readable but cannot adopt a newer approval.
+            if ($this->approvalRevision === null) {
+                $this->logAttempt($attempt, 'legacy_approval_binding_missing', 0);
+                return;
+            }
+            $submission = KycProviderSubmission::query()->where('user_id', $this->userId)->where('provider_id', $this->providerId)->sole();
+            try {
+                \App\Services\Wallet\Concurrency\OwnerFirst::users([$this->userId], function () use ($complianceEvidenceService, $submission): void {
+                    $complianceEvidenceService->assertCurrentApproval($submission->fresh(), $this->approvalRevision);
+                });
+            } catch (RuntimeException) {
+                $this->logAttempt($attempt, 'stale_approval_revision', 0);
+                return;
+            }
+
             if (app(\App\Services\Nium\NiumHkApprovedKycMethod::class)->usesManualWorkflow($this->userId, $this->providerId)) {
-                $result = app(\App\Services\Nium\NiumHkApprovedKycWorkflow::class)->advance($user, $provider);
+                $result = app(\App\Services\Nium\NiumHkApprovedKycWorkflow::class)->advance($user, $provider, $this->approvalRevision);
                 $this->logAttempt($attempt, $result['state'], 0);
                 if ($result['retry'] ?? false) {
                     $this->release($this->retryDelay($attempt));
@@ -81,10 +100,6 @@ class ContinueNiumCustomerOnboardingJob implements ShouldBeUnique, ShouldQueue
             }
 
             if (filled($providerAccount->external_customer_id)) {
-                $submission = KycProviderSubmission::query()
-                    ->where('user_id', $user->id)
-                    ->where('provider_id', $provider->id)
-                    ->first();
                 if ($submission !== null && ($submission->status !== 'submitted' || $submission->submitted_at === null)) {
                     $complianceEvidenceService->markNiumSubmissionSubmitted($submission, $providerAccount->id);
                 }
@@ -93,26 +108,20 @@ class ContinueNiumCustomerOnboardingJob implements ShouldBeUnique, ShouldQueue
                 return;
             }
 
-            $preparation = $documentPreparationService->prepare($user);
-            $pendingDocumentCount = (int) ($preparation['pending_document_count'] ?? 0);
-
+            $result = $onboardingService->beginOnboarding($provider, $user, approvalRevision: $this->approvalRevision);
+            $providerAccount = $result->providerAccount;
+            $pendingDocumentCount = (int) data_get($result->metadata, 'pending_document_count', 0);
             if ($pendingDocumentCount > 0) {
                 $this->logAttempt($attempt, 'documents_processing', $pendingDocumentCount);
                 $this->release($this->retryDelay($attempt));
-
                 return;
             }
-
-            $providerAccount = $onboardingService->syncUser($provider, $user);
+            if ($providerAccount === null) throw new RuntimeException('Onboarding returned no provider account.');
             $state = filled($providerAccount->external_customer_id)
                 ? 'customer_created'
                 : 'customer_creation_deferred';
 
             if (filled($providerAccount->external_customer_id)) {
-                $submission = KycProviderSubmission::query()
-                    ->where('user_id', $user->id)
-                    ->where('provider_id', $provider->id)
-                    ->first();
 
                 if ($submission !== null && ($submission->status !== 'submitted' || $submission->submitted_at === null)) {
                     $complianceEvidenceService->markNiumSubmissionSubmitted($submission, $providerAccount->id);

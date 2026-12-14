@@ -27,6 +27,14 @@ final class DynamicFinancialExecutionV2Executor
         catch (Throwable $e) {
             // Serialize refusal with any concurrent claim. Only an unclaimed intent may be refused here.
             $this->locked($id, function ($i, $o) use ($e): void {
+                // Wallet contention may clear after another independent claim is accepted.
+                // Defer only untouched work; the next dispatch revalidates everything.
+                // Unknown/unsafe peers remain fenced, and expiry recovery remains unchanged.
+                if ($e instanceof \RuntimeException && $e->getMessage() === 'dynamic_wallet_has_unresolved_payout'
+                    && in_array($o->state, ['held', 'eligible'], true) && $o->attempts === 0
+                    && $o->submission_started_at === null && $o->provider_reference === null
+                    && $o->operation_key === null && $o->request_json === null && $o->request_sha256 === null
+                    && $o->exception_code === null) return;
                 if (in_array($o->state, ['held', 'eligible'], true)) $this->refuse($o, $this->reason($e));
             });
             return;

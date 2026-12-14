@@ -28,7 +28,8 @@ final class DynamicFinancialExecutionV2Service
         return OwnerFirst::users([$owner->id], function () use ($owner, $request, $authority): string {
             $document = $authority->snapshot();
             $authority->assertBinding($request, $authority->fingerprint(), now()->toDateTimeImmutable());
-            $this->validate($owner, $request, $document);
+            $records = $this->validate($owner, $request, $document);
+            $this->ledger->assertAvailableForReservation($records->wallet, $document['terms']['total_usd_debit']);
             $existing = DB::table('nium_dynamic_verified_authorities')->where('user_id', $owner->id)
                 ->where('fingerprint', $authority->fingerprint())->lockForUpdate()->first();
             if ($existing !== null) return $existing->id;
@@ -281,7 +282,9 @@ final class DynamicFinancialExecutionV2Service
         DynamicPayoutGate::assertWalletClear((int) $provider->id, $s['wallet'], $exceptIntent);
         $this->assertTimeAndRevocation(null, $document);
         // Re-issue over CURRENT authenticated retained evidence. Never hydrate an archived array as a capability.
-        $current = $this->issuer->issue($request, now()->toDateTimeImmutable())->snapshot();
+        $current = ($exceptIntent !== null && $this->issuer->usesRealNiumSource()
+            ? $this->issuer->issueForCommittedExecution($request, now()->toDateTimeImmutable(), $exceptIntent)
+            : $this->issuer->issue($request, now()->toDateTimeImmutable()))->snapshot();
         $current['issued_at'] = $document['issued_at']; // Issuance instant alone is not a changed financial term.
         if (C::canonical($current) !== C::canonical($document)) C::refuse('dynamic_financial_terms_changed');
         $this->assertTimeAndRevocation(null, $document);

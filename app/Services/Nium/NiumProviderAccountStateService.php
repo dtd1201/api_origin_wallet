@@ -167,10 +167,12 @@ class NiumProviderAccountStateService
         });
     }
 
-    public function claimCustomerCreate(UserProviderAccount $providerAccount): ?UserProviderAccount
+    public function claimCustomerCreate(UserProviderAccount $providerAccount, ?string $approvalRevision = null): ?UserProviderAccount
     {
-        return OwnerFirst::account($providerAccount, function () use ($providerAccount): ?UserProviderAccount {
+        return OwnerFirst::account($providerAccount, function () use ($providerAccount, $approvalRevision): ?UserProviderAccount {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
+            $user = $account->user()->firstOrFail();
+            $user->kycProfile()->lockForUpdate()->firstOrFail();
 
             if (
                 filled($account->external_customer_id)
@@ -184,13 +186,17 @@ class NiumProviderAccountStateService
                 return null;
             }
 
+            $evidence = app(\App\Services\Compliance\ComplianceEvidenceService::class);
+            $approvalRevision ??= $evidence->approvalRevision($user, $account->provider);
+            $ticket = $evidence->reserveOperation((int) $user->id, (int) $account->provider_id,
+                $approvalRevision, 'customer_create', (string) $account->external_reference);
             $account->update([
                 'reconciliation_status' => 'pending',
                 'reconciliation_error' => self::CUSTOMER_CREATE_SUBMITTING,
                 'reconciliation_requested_at' => now(),
             ]);
 
-            return $account->fresh();
+            return $account->fresh()->setRelation('kycOperationReservation', $ticket);
         }, attempts: 3);
     }
 
@@ -420,6 +426,9 @@ class NiumProviderAccountStateService
         $providerAccount = $providerAccount->fresh();
 
         $this->syncSubmission($providerAccount);
+        if (in_array($source, ['nium_v5_customer_get_response', 'nium_v5_customer_list_response', 'nium_v5_duplicate_external_id_recovery'], true)) {
+            app(\App\Services\Compliance\ComplianceEvidenceService::class)->reconcileCustomerCreation($providerAccount);
+        }
 
         $after = $this->auditState($providerAccount);
 
@@ -495,12 +504,24 @@ class NiumProviderAccountStateService
         KycProviderSubmission $submission,
         UserProviderAccount $providerAccount,
     ): void {
-        $submission->update(
-            $this->authenticatedStateProjector->submissionUpdates(
+        $updates = $this->authenticatedStateProjector->submissionUpdates(
                 $providerAccount,
                 (array) $submission->metadata,
-            ),
-        );
+            );
+        $protected = \Illuminate\Support\Arr::only((array) $submission->metadata,
+            ['kyc_approval', 'kyc_approval_history', 'kyc_operations', 'previous_submission', 'invalidation_history', 'manual_initiation_history']);
+        $updates['metadata'] = [...$updates['metadata'], ...$protected];
+        // Provider facts remain on the account/evidence/audit. They never revive an invalidated local approval.
+        if (! \App\Models\KycProfile::query()->whereKey($submission->kyc_profile_id)->where('user_id', $submission->user_id)
+                ->whereIn('status', ['approved', 'verified'])->exists()
+            || (isset($protected['kyc_approval']) && (($protected['kyc_approval']['active'] ?? null) !== true
+            || ! \App\Models\KycProfile::query()->whereKey($submission->kyc_profile_id)->where('user_id', $submission->user_id)
+                ->whereIn('status', ['approved', 'verified'])
+                ->where('metadata->kyc_approval_revision', $protected['kyc_approval']['revision'] ?? '')->exists()))) {
+            $submission->update(['metadata' => $updates['metadata']]);
+            return;
+        }
+        $submission->update($updates);
     }
 
     private function auditState(UserProviderAccount $providerAccount): array

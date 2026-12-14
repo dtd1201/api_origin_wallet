@@ -53,7 +53,7 @@ final class DynamicPayoutGate
 
     public static function assertWalletClear(int $providerId, string $wallet, ?string $exceptIntent = null): void
     {
-        if (NiumDynamicPayoutOutbox::query()->join('nium_dynamic_intents as i', 'i.id', '=', 'nium_dynamic_payout_outbox.intent_id')
+        $blocking = NiumDynamicPayoutOutbox::query()->useWritePdo()->join('nium_dynamic_intents as i', 'i.id', '=', 'nium_dynamic_payout_outbox.intent_id')
             ->where('i.provider_id', $providerId)->where('i.source_wallet', $wallet)
             ->when($exceptIntent !== null, fn ($q) => $q->where('i.id', '!=', $exceptIntent))
             ->where(function ($q): void {
@@ -83,8 +83,10 @@ final class DynamicPayoutGate
                     });
                 }
             )
-            ->exists()) {
-            throw new RuntimeException('dynamic_wallet_has_unresolved_payout');
+            ->pluck('nium_dynamic_payout_outbox.id');
+        foreach ($blocking as $id) {
+            try { DynamicWalletCommitmentPolicy::assertNormalSubmitted($id, $providerId, $wallet); }
+            catch (\Throwable $e) { throw new RuntimeException('dynamic_wallet_has_unresolved_payout', 0, $e); }
         }
     }
 }

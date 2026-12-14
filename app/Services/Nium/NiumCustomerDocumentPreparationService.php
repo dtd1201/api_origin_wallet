@@ -25,8 +25,9 @@ class NiumCustomerDocumentPreparationService
     /**
      * @return array{ready: bool, pending_document_count: int}
      */
-    public function prepare(User $user): array
+    public function prepare(User $user, ?array $operation = null): array
     {
+        if ($operation === null) throw new RuntimeException('Standard document preparation requires an approval operation context.');
         $user->loadMissing(['kycProfile.documents', 'kycProfile.relatedPersons.documents']);
         $profile = $user->kycProfile;
 
@@ -43,8 +44,8 @@ class NiumCustomerDocumentPreparationService
                 ->sortBy(fn (KycDocument $document): int => (int) $document->getKey()) as $document
         ) {
             try {
-                $state = $manualIntent ? $this->prepareManualCorrectionDocument($document, $user)
-                    : $this->prepareDocument($document, $user);
+                $state = $manualIntent ? $this->prepareManualCorrectionDocument($document, $user, $operation)
+                    : $this->prepareDocument($document, $user, $operation);
                 if ($state === 'PROCESSING') {
                     $pendingDocumentCount++;
                 }
@@ -63,8 +64,9 @@ class NiumCustomerDocumentPreparationService
         ];
     }
 
-    public function prepareManualCorrectionDocument(KycDocument $document, User $user): string
+    public function prepareManualCorrectionDocument(KycDocument $document, User $user, ?array $operation = null): string
     {
+        if ($operation !== null) return $this->prepareDocument($document, $user, $operation, true);
         $lock = $this->documentLock($document);
         try {
             $acquired = $lock->get();
@@ -211,12 +213,11 @@ class NiumCustomerDocumentPreparationService
     }
 
     /**
-     * The cache lock prevents concurrent uploads during normal execution. It cannot provide
-     * exactly-once delivery if Nium accepts the file and the process dies before nium_file_id
-     * is persisted. Eliminating that crash window requires a Nium-confirmed idempotency or
-     * file-recovery contract; x-request-id is not treated as an idempotency key here.
+     * The cache lock is an optimization. Standard onboarding additionally uses its durable
+     * per-document dispatch fence. The separate legacy correction path retains its existing
+     * unknown-upload hold; x-request-id is not treated as a provider idempotency key.
      */
-    private function prepareDocument(KycDocument $document, User $user): string
+    private function prepareDocument(KycDocument $document, User $user, ?array $operation = null, bool $manual = false): string
     {
         $lock = $this->documentLock($document);
 
@@ -227,23 +228,26 @@ class NiumCustomerDocumentPreparationService
         }
 
         if ($acquired !== true) {
+            if ($manual) throw new RuntimeException('The reviewed passport is already being prepared for Nium.');
             return 'PROCESSING';
         }
 
         try {
-            return $this->prepareLockedDocument($document, $user);
+            return $this->prepareLockedDocument($document, $user, $operation);
         } finally {
             $lock->release();
         }
     }
 
-    private function prepareLockedDocument(KycDocument $document, User $user): string
+    private function prepareLockedDocument(KycDocument $document, User $user, ?array $operation = null): string
     {
+        if ($operation !== null) $this->fileService->assertApprovedPreparation($document, $user, $operation);
         $document->refresh();
         $fileId = $this->metadataString($document, 'nium_file_id');
 
         if ($fileId === null) {
-            $created = $this->fileService->createFile($document, $user);
+            $created = $this->fileService->createFile($document, $user, $operation);
+            $document->refresh();
             $persistedFileId = $this->metadataString($document, 'nium_file_id');
 
             if (
@@ -267,6 +271,19 @@ class NiumCustomerDocumentPreparationService
 
         if (! Str::isUuid($fileId)) {
             throw new RuntimeException("KYC document [{$document->getKey()}] has an invalid Nium file id.");
+        }
+
+        if ($operation !== null && data_get($document->metadata, 'nium_file_recovery_requires_verification') === true) {
+            // A recovered POST is historical evidence; use the existing authenticated details endpoint
+            // before the recovered file can be reused, even if that POST originally reported AVAILABLE.
+            $details = $this->fileService->refreshDocumentState($document, $user);
+            $state = $this->acceptedState($document, $details['state'] ?? null);
+            \App\Services\Wallet\Concurrency\OwnerFirst::users([$user->id], function () use ($document, $fileId): void {
+                $current = KycDocument::query()->whereKey($document->id)->lockForUpdate()->sole();
+                if ($this->metadataString($current, 'nium_file_id') !== $fileId) throw new RuntimeException('Recovered file identity changed during verification.');
+                $current->update(['metadata' => [...(array) $current->metadata, 'nium_file_recovery_requires_verification' => false]]);
+            });
+            return $state;
         }
 
         $state = $this->normalizedState($document);

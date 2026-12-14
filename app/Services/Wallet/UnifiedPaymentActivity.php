@@ -17,7 +17,8 @@ use Illuminate\Support\Facades\DB;
 final class UnifiedPaymentActivity
 {
     public function __construct(private readonly DynamicPaymentReadService $payments,
-        private readonly TransactionWalletContextService $walletContext) {}
+        private readonly TransactionWalletContextService $walletContext,
+        private readonly PaymentDetailsProjection $details = new PaymentDetailsProjection()) {}
 
     public function transactions(Request $request, ?User $owner = null): array
     {
@@ -34,14 +35,14 @@ final class UnifiedPaymentActivity
 
     public function detail(Request $request, string $selector, ?User $owner = null): array
     {
-        if (preg_match('/^dynamic:([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/D', $selector, $match) === 1) return $this->dynamic($match[1], $owner);
+        if (preg_match('/^dynamic:([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/D', $selector, $match) === 1) return $this->dynamic($match[1], $owner, true, $this->instructionVisible($request, $owner));
         abort_unless(ctype_digit($selector), 404);
         $record = Transaction::query()->when($owner !== null, fn ($q) => $q->where('user_id', $owner->id))->findOrFail($selector);
         // Detail navigation remains stable after a verified provider row is folded into its payment.
         $unlinked = DB::table('transactions as tr')->where('tr.id', $record->id);
         DynamicTransactionCorrelation::excludeLinked($unlinked, 'tr');
-        if (! $unlinked->exists()) return $this->dynamic($record->raw_data['dynamic_wallet_mapping']['verified_intent_id'], $owner);
-        return $this->provider($record->id, $request, $owner);
+        if (! $unlinked->exists()) return $this->dynamic($record->raw_data['dynamic_wallet_mapping']['verified_intent_id'], $owner, true, $this->instructionVisible($request, $owner));
+        return $this->provider($record->id, $request, $owner, true);
     }
 
     public function transfers(Request $request): array
@@ -119,23 +120,40 @@ final class UnifiedPaymentActivity
             'per_page' => $page->perPage(), 'total' => $page->total(), 'currencies' => $currencies, 'statuses' => $statuses];
     }
 
-    private function provider(int $id, Request $request, ?User $owner): array
+    private function provider(int $id, Request $request, ?User $owner, bool $detail = false): array
     {
         $record = Transaction::query()->when($owner !== null, fn ($q) => $q->where('user_id', $owner->id))->findOrFail($id);
         if ($owner !== null) $record->setAttribute('wallet_context_projection', $this->walletContext->context($record));
         $resource = $owner === null ? new TransactionDetailResource($record) : new TransactionResource($record);
         $mapping = $record->raw_data['dynamic_wallet_mapping'] ?? null;
-        return [...$resource->resolve($request), 'record_kind' => 'provider', 'activity_key' => 'provider:'.$id,
+        $result = [...$resource->resolve($request), 'record_kind' => 'provider', 'activity_key' => 'provider:'.$id,
             'billing_observation' => is_array($mapping) ? ($mapping['billing'] ?? null) : null,
             'destination_observation' => is_array($mapping) ? ($mapping['destination'] ?? null) : null,
             // This branch is reached only after excludeLinked retained the standalone row.
             'correlation_pending' => is_array($mapping)];
+        if ($detail) {
+            $transfer = null;
+            if ($mapping === null && $record->transfer_id !== null && $this->instructionVisible($request, $owner)) {
+                $transfer = Transfer::query()->with('provider:id,code')->where('user_id', $record->user_id)
+                    ->where('provider_id', $record->provider_id)->find($record->transfer_id);
+            }
+            $result['payment_details'] = $this->details->transaction($record, $result, $transfer,
+                $transfer === null ? [] : PaymentDetailsDisplaySources::transfer($transfer));
+        }
+        return $result;
     }
 
-    private function dynamic(string $id, ?User $owner = null): array
+    private function instructionVisible(Request $request, ?User $owner): bool
+    {
+        // Transfer/monitoring permission stays separate from transactions.view.
+        return $owner !== null || $request->user()?->hasPermission('transfers.view') === true;
+    }
+
+    private function dynamic(string $id, ?User $owner = null, bool $detail = false, bool $instructionVisible = true): array
     {
         $intent = NiumDynamicIntent::query()->where('execution_contract_version', 2)
             ->when($owner !== null, fn ($q) => $q->where('user_id', $owner->id))->findOrFail($id);
+        $admin = $owner === null;
         $owner ??= User::query()->findOrFail($intent->user_id);
         $p = $this->payments->customer($owner, $id);
         $money = fn (?string $amount) => $amount === null ? null : ['amount' => $amount, 'currency' => $p['source_currency']];
@@ -167,7 +185,7 @@ final class UnifiedPaymentActivity
             'paid' => 'completed', 'requires_attention' => 'exception',
             'queued', 'processing', 'pending_provider_confirmation' => 'processing', default => $p['status'],
         };
-        return ['id' => 'dynamic:'.$id, 'record_kind' => 'dynamic', 'activity_key' => 'dynamic:'.$id,
+        $result = ['id' => 'dynamic:'.$id, 'record_kind' => 'dynamic', 'activity_key' => 'dynamic:'.$id,
             'user_id' => (int) $intent->user_id, 'provider_id' => (int) $intent->provider_id,
             'bank_account_id' => null, 'transfer_id' => null, 'external_transaction_id' => $p['client_reference'],
             'transaction_type' => 'Dynamic payment', 'direction' => 'debit', 'currency' => $p['source_currency'],
@@ -184,5 +202,18 @@ final class UnifiedPaymentActivity
                 'financial_state' => $p['financial_state'], 'reservation_state' => $p['reservation_state'],
                 'payout_rail' => $p['payout_rail'] ?? 'LOCAL', 'recipient_net_guaranteed' => false,
                 'provider_records' => $providerRecords], 'can_resubmit' => false];
+        if ($detail) {
+            $result['payment_details'] = $this->details->dynamic($intent, $p, $result, $instructionVisible,
+                $instructionVisible ? PaymentDetailsDisplaySources::dynamic($intent) : []);
+            if ($admin) {
+                $result['payment_details_admin'] = [
+                    'customer_id' => (int) $intent->user_id,
+                    // Operational provider metadata; never a historical party snapshot.
+                    'provider_name' => IntegrationProvider::query()->whereKey($intent->provider_id)->value('name'),
+                    'financial_reconciled' => $instructionVisible ? $p['financial_reconciled'] : null,
+                ];
+            }
+        }
+        return $result;
     }
 }
