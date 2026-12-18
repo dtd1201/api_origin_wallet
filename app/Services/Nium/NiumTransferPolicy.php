@@ -229,13 +229,9 @@ final class NiumTransferPolicy
             && collect($authoritativePurposeCodes)->contains('code', $code);
     }
 
-    private function assertCustomerAndBeneficiary(
-        User $user,
-        IntegrationProvider $provider,
-        Beneficiary $beneficiary,
-        string $targetCurrency,
-        bool $sealedStandard = false,
-    ): void {
+    /** Shared local predicate for payout policy and Standard admission projection. */
+    public function assertHkBusinessCustomer(User $user): void
+    {
         $user->loadMissing('kycProfile');
         $profile = $user->kycProfile;
 
@@ -247,6 +243,16 @@ final class NiumTransferPolicy
                 'Nium transfers currently require an HK corporate customer.'
             );
         }
+    }
+
+    private function assertCustomerAndBeneficiary(
+        User $user,
+        IntegrationProvider $provider,
+        Beneficiary $beneficiary,
+        string $targetCurrency,
+        bool $sealedStandard = false,
+    ): void {
+        $this->assertHkBusinessCustomer($user);
 
         if ($beneficiary->user_id !== $user->id
             || $beneficiary->provider_id !== $provider->id) {

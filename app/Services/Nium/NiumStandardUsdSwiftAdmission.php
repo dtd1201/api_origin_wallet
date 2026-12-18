@@ -38,9 +38,12 @@ final class NiumStandardUsdSwiftAdmission
             }
             $allowed = true;
         } catch (Throwable) { $allowed = false; }
-        $expires = $allowed ? config('nium_standard_usd_swift.authorization.valid_until') : null;
+        // Permanent business permission has no expiry. Only an actually retained
+        // runtime snapshot can supply its projection lifetime; no synthetic date.
+        $expires = $allowed && config('nium_standard_usd_swift.authorization.mode') !== 'PERMANENT_CORRIDOR'
+            ? config('nium_standard_usd_swift.authorization.valid_until') : null;
         if ($allowed && isset($admission['customer_details']['expires_at'])
-            && new \DateTimeImmutable($admission['customer_details']['expires_at']) < new \DateTimeImmutable($expires)) {
+            && ($expires === null || new \DateTimeImmutable($admission['customer_details']['expires_at']) < new \DateTimeImmutable($expires))) {
             $expires = $admission['customer_details']['expires_at'];
         }
         return ['allowed' => $allowed, 'reason' => $allowed ? null : 'standard_usd_swift_admission_unavailable',
@@ -71,6 +74,7 @@ final class NiumStandardUsdSwiftAdmission
             if (config('nium_standard_usd_swift.enabled') !== true || ! $this->candidate($b)
                 || $b->status !== 'active' || ! filled($b->external_beneficiary_id)
                 || $b->provider?->code !== 'nium' || $b->provider?->status !== 'active') $this->deny();
+            app(NiumTransferPolicy::class)->assertHkBusinessCustomer($b->user);
             // Reuse the existing Admin approval policy; do not admit amounts
             // which that policy could allow to skip approval.
             if (config('wallet.ledger.enabled', true) !== true
@@ -88,15 +92,7 @@ final class NiumStandardUsdSwiftAdmission
                 || ! filled($account->external_customer_id) || ! filled($account->external_account_id)) $this->deny();
             $scope = $this->scope($b, $account);
             $approval = config('nium_standard_usd_swift.authorization');
-            if (! is_array($approval) || ($approval['scope'] ?? null) !== $scope
-                || ($approval['evidence_source'] ?? null) !== 'NIUM'
-                || ($approval['wallet_debit_model'] ?? null) !== 'PRINCIPAL_ONLY'
-                || ! preg_match('/^[a-f0-9]{64}$/D', $approval['evidence_sha256'] ?? '')
-                || ! is_string($approval['approved_by'] ?? null) || trim($approval['approved_by']) === ''
-                || ! is_string($approval['reference'] ?? null) || trim($approval['reference']) === ''
-                || ! is_string($approval['valid_from'] ?? null) || ! is_string($approval['valid_until'] ?? null)
-                || new \DateTimeImmutable($approval['valid_from']) > now()->toDateTimeImmutable()
-                || new \DateTimeImmutable($approval['valid_until']) <= now()->toDateTimeImmutable()) $this->deny();
+            $this->assertAuthorization($b, $scope, $approval);
 
             $evidence = app(NiumBeneficiaryPayoutMethodResolver::class)->successfulRequestEvidence($b);
             $log = $evidence === null ? null : ApiRequestLog::query()->find($evidence->apiRequestLogId);
@@ -165,6 +161,67 @@ final class NiumStandardUsdSwiftAdmission
         }
     }
 
+    /** Business permission covers this fixed population, never one customer's identity. */
+    public function businessScope(Beneficiary $b): array
+    {
+        return ['provider_id' => (string) $b->provider_id,
+            'origin' => rtrim((string) config('services.nium.base_url'), '/'),
+            'client' => app(NiumService::class)->clientId(), 'customer_region' => 'HK', 'customer_type' => 'BUSINESS',
+            'company_country' => 'HK', 'destination_country' => 'BH', 'beneficiary_type' => 'CORPORATE',
+            'source_currency' => 'USD', 'destination_currency' => 'USD', 'payout_method' => 'SWIFT'];
+    }
+
+    private function assertAuthorization(Beneficiary $b, array $runtimeScope, mixed $approval): void
+    {
+        if (! is_array($approval)
+            || ($approval['evidence_source'] ?? null) !== 'NIUM'
+            || ($approval['wallet_debit_model'] ?? null) !== 'PRINCIPAL_ONLY'
+            || ! is_string($approval['evidence_sha256'] ?? null)
+            || ! preg_match('/^[a-f0-9]{64}$/D', $approval['evidence_sha256'])
+            || ! is_string($approval['approved_by'] ?? null) || trim($approval['approved_by']) === ''
+            || ! is_string($approval['reference'] ?? null) || trim($approval['reference']) === '') $this->deny();
+
+        // Version markers never fall back to legacy validation, even if malformed.
+        if (array_key_exists('schema_version', $approval) || array_key_exists('mode', $approval)
+            || array_key_exists('population', $approval)) {
+            $keys = ['schema_version', 'mode', 'population', 'scope', 'approved_by', 'reference', 'valid_from',
+                'wallet_debit_model', 'evidence_source', 'evidence_sha256', 'evidence_reference',
+                'fee_policy_basis', 'provider_fee_applicability'];
+            if (array_diff(array_keys($approval), $keys) !== [] || array_diff($keys, array_keys($approval)) !== []
+                || $approval['schema_version'] !== 2 || $approval['mode'] !== 'PERMANENT_CORRIDOR'
+                || $approval['population'] !== 'ALL_ELIGIBLE' || ! is_array($approval['scope'])
+                || $approval['fee_policy_basis'] !== 'BUSINESS_OWNER_APPROVED'
+                || $approval['provider_fee_applicability'] !== 'CUSTOMER_SPECIFIC_ASSIGNMENT_UNVERIFIED'
+                || ! is_string($approval['evidence_reference']) || trim($approval['evidence_reference']) === '') $this->deny();
+            // JSON object key order does not change scope meaning; values and keys remain exact.
+            $actual = $approval['scope'];
+            $expected = $this->businessScope($b);
+            ksort($actual);
+            ksort($expected);
+            if ($actual !== $expected || $this->effectiveUtc($approval['valid_from']) > now()->toDateTimeImmutable()) $this->deny();
+            // Evidence provenance/digest retain the existing reviewed-evidence contract.
+            // They do not prove zero provider fees, fee completeness or per-customer assignment.
+            return;
+        }
+
+        // Preserve the legacy scope, parsing and boundary behavior. Never infer permanence.
+        if (($approval['scope'] ?? null) !== $runtimeScope
+            || ! is_string($approval['valid_from'] ?? null) || ! is_string($approval['valid_until'] ?? null)
+            || new \DateTimeImmutable($approval['valid_from']) > now()->toDateTimeImmutable()
+            || new \DateTimeImmutable($approval['valid_until']) <= now()->toDateTimeImmutable()) $this->deny();
+    }
+
+    private function effectiveUtc(mixed $value): \DateTimeImmutable
+    {
+        if (! is_string($value) || ! preg_match('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z\z/D', $value)) $this->deny();
+        $date = \DateTimeImmutable::createFromFormat(str_contains($value, '.') ? '!Y-m-d\TH:i:s.u\Z' : '!Y-m-d\TH:i:s\Z',
+            $value, new \DateTimeZone('UTC'));
+        $errors = \DateTimeImmutable::getLastErrors();
+        if ($date === false || ($errors !== false && ($errors['warning_count'] !== 0 || $errors['error_count'] !== 0))) $this->deny();
+        return $date;
+    }
+
+    /** Exact per-transfer identity; unchanged for both authorization modes. */
     public function scope(Beneficiary $b, UserProviderAccount $a): array
     {
         return ['owner' => (string) $b->user_id, 'provider_id' => (string) $b->provider_id,

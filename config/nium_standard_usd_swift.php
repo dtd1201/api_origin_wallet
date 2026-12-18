@@ -1,11 +1,27 @@
 <?php
 
+$authorization = null;
+$authorizationJson = env('NIUM_STANDARD_HK_BH_USD_SWIFT_AUTHORIZATION_JSON');
+if (is_string($authorizationJson) && trim($authorizationJson) !== '') {
+    try {
+        // Reuse the existing pure JSON validator to refuse duplicate object keys.
+        \App\Services\Nium\DynamicConfirmation\ExactProviderJson::decode($authorizationJson);
+        $decoded = json_decode($authorizationJson, true, 64, JSON_THROW_ON_ERROR);
+        if (is_array($decoded) && ! array_is_list($decoded)) $authorization = $decoded;
+    } catch (\JsonException | \RuntimeException) {
+        // Invalid private input never enables admission or falls back to an approval.
+    }
+}
+
 return [
-    // Enable only after reviewing scoped Nium product/collection evidence. No runtime override.
+    // Emergency disable. No request-controlled override; propagate config to every process.
     'enabled' => env('NIUM_STANDARD_HK_BH_USD_SWIFT_ENABLED', false),
-    // Server-controlled approval: scope, approved_by, reference, evidence_sha256,
-    // valid_from, valid_until, wallet_debit_model=PRINCIPAL_ONLY, evidence_source=NIUM.
-    // Scope must match NiumStandardUsdSwiftAdmission::scope() exactly.
-    'authorization' => null,
+    // Private JSON only; never commit live approval, identifiers or reviewed evidence.
+    // V2 PERMANENT_CORRIDOR uses businessScope(), not the per-transfer runtime scope().
+    // Keep evidence_source/evidence_sha256 and the NIUM ticket in evidence_reference.
+    // BUSINESS_OWNER_APPROVED is policy authority, not verified customer fee assignment.
+    // Legacy unversioned authorization retains its exact scope and validity window.
+    'authorization' => $authorization,
+    // Runtime evidence lifetime, independent of permanent business authorization.
     'corridor_valid_seconds' => 3600,
 ];
