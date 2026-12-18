@@ -38,6 +38,19 @@ class KycProviderSubmission extends Model
         ];
     }
 
+    /** Recovery evidence stays server-side even on existing metadata-bearing Admin endpoints. */
+    public function attributesToArray(): array
+    {
+        $attributes = parent::attributesToArray();
+        if (is_array($attributes['metadata']['kyc_operations'] ?? null)) {
+            foreach ($attributes['metadata']['kyc_operations'] as &$operation) {
+                if (is_array($operation)) unset($operation['recovery'], $operation['recovery_evidence_sha256']);
+            }
+            unset($operation);
+        }
+        return $attributes;
+    }
+
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);

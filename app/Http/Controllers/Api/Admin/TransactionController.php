@@ -20,6 +20,7 @@ class TransactionController extends Controller
 
     public function store(Request $request): JsonResponse
     {
+        abort_if($request->has('raw_data.dynamic_wallet_mapping'), 422, 'Dynamic mapping is owned by authenticated synchronization.');
         $validated = $request->validate([
             'user_id' => ['required', 'exists:users,id'],
             'provider_id' => ['sometimes', 'nullable', 'exists:integration_providers,id'],
@@ -41,7 +42,14 @@ class TransactionController extends Controller
 
         $validated['provider_id'] = PrimaryProvider::resolveForRequest($validated['provider_id'] ?? null)->id;
 
-        $transaction = DB::transaction(fn () => Transaction::create($validated));
+        abort_if(\App\Services\Nium\NiumTransactionWriter::isDynamicRecord(new Transaction($validated)), 422,
+            'Dynamic provider observations are owned by authenticated synchronization.');
+
+        $transaction = $this->guardedWrite([$validated['user_id']], [$validated['provider_id']], function () use ($validated): Transaction {
+            abort_if(\App\Services\Nium\NiumTransactionWriter::isDynamicRecord(new Transaction($validated)), 422,
+                'Dynamic provider observations are owned by authenticated synchronization.');
+            return Transaction::create($validated);
+        });
 
         return response()->json((new TransactionDetailResource($transaction))->resolve($request), 201);
     }
@@ -53,6 +61,9 @@ class TransactionController extends Controller
 
     public function update(Request $request, Transaction $transaction): JsonResponse
     {
+        abort_if(\App\Services\Nium\NiumTransactionWriter::isDynamicRecord($transaction)
+            || $request->has('raw_data.dynamic_wallet_mapping'), 422,
+            'Dynamic provider observations are owned by authenticated synchronization.');
         $validated = $request->validate([
             'user_id' => ['sometimes', 'exists:users,id'],
             'provider_id' => ['sometimes', 'nullable', 'exists:integration_providers,id'],
@@ -76,7 +87,22 @@ class TransactionController extends Controller
             $validated['provider_id'] = PrimaryProvider::resolveForRequest($validated['provider_id'])->id;
         }
 
-        $transaction = DB::transaction(function () use ($transaction, $validated): Transaction {
+        $candidate = clone $transaction;
+        $candidate->fill($validated);
+        abort_if(\App\Services\Nium\NiumTransactionWriter::isDynamicRecord($candidate), 422,
+            'Dynamic provider observations are owned by authenticated synchronization.');
+
+        $transaction = $this->guardedWrite([$transaction->user_id, $validated['user_id'] ?? $transaction->user_id],
+            [$transaction->provider_id, $validated['provider_id'] ?? $transaction->provider_id], function () use ($transaction, $validated): Transaction {
+            $discovered = $transaction;
+            $transaction = Transaction::query()->lockForUpdate()->findOrFail($transaction->id);
+            abort_unless((string) $transaction->user_id === (string) $discovered->user_id
+                && (string) $transaction->provider_id === (string) $discovered->provider_id, 409, 'Transaction binding changed.');
+            $candidate = clone $transaction;
+            $candidate->fill($validated);
+            abort_if(\App\Services\Nium\NiumTransactionWriter::isDynamicRecord($transaction)
+                || \App\Services\Nium\NiumTransactionWriter::isDynamicRecord($candidate), 422,
+                'Dynamic provider observations are owned by authenticated synchronization.');
             $transaction->update($validated);
 
             return $transaction->fresh();
@@ -87,8 +113,28 @@ class TransactionController extends Controller
 
     public function destroy(Transaction $transaction): JsonResponse
     {
-        DB::transaction(fn () => $transaction->delete());
+        abort_if(\App\Services\Nium\NiumTransactionWriter::isDynamicRecord($transaction), 422,
+            'Dynamic provider observations cannot be deleted through generic CRUD.');
+        $this->guardedWrite([$transaction->user_id], [$transaction->provider_id], function () use ($transaction): void {
+            $discovered = $transaction;
+            $transaction = Transaction::query()->lockForUpdate()->findOrFail($transaction->id);
+            abort_unless((string) $transaction->user_id === (string) $discovered->user_id
+                && (string) $transaction->provider_id === (string) $discovered->provider_id, 409, 'Transaction binding changed.');
+            abort_if(\App\Services\Nium\NiumTransactionWriter::isDynamicRecord($transaction), 422,
+                'Dynamic provider observations cannot be deleted through generic CRUD.');
+            $transaction->delete();
+        });
 
         return response()->json(status: 204);
+    }
+
+    private function guardedWrite(array $owners, array $providers, \Closure $write): mixed
+    {
+        return \App\Services\Wallet\Concurrency\OwnerFirst::users($owners, function () use ($providers, $write): mixed {
+            $providers = array_values(array_unique(array_filter($providers)));
+            sort($providers, SORT_NUMERIC);
+            foreach ($providers as $provider) DB::selectOne('SELECT pg_advisory_xact_lock(?, ?)', [1313428820, (int) $provider], false);
+            return $write();
+        });
     }
 }

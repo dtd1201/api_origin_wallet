@@ -2,13 +2,18 @@
 
 namespace App\Services\Integrations;
 
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Models\ApiRequestLog;
 use App\Models\IntegrationProvider;
 use App\Models\User;
 use App\Services\Integrations\Contracts\ProviderClient;
 use App\Services\Nium\NiumApiExchangeEvidenceStore;
 use App\Services\Nium\NiumEvidencePersistenceException;
+use App\Services\Nium\NiumRemittanceDispatchHeldException;
 use App\Services\Nium\NiumSafeValueProjector;
+use App\Services\Nium\NiumProviderAccountStateService;
+use App\Services\Nium\DynamicConfirmation\DynamicPayoutEnvironment;
+use App\Services\Nium\DynamicConfirmation\ExactProviderJson;
 use App\Support\SensitiveDataSanitizer;
 use Carbon\Carbon;
 use Carbon\CarbonImmutable;
@@ -36,6 +41,11 @@ class ProviderHttpClient implements ProviderClient
         private readonly bool $persistRawExchange = true,
         private readonly bool $singleDispatchAssignment = false,
         private readonly bool $readOnlyVirtualAccountReconciliation = false,
+        private readonly ?\Closure $beforeDispatch = null,
+        private readonly ?\App\Services\Nium\DynamicConfirmation\DynamicPayoutWireClaim $dynamicPayoutClaim = null,
+        private readonly ?\App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutQuoteRequest $dynamicReferenceQuote = null,
+        private readonly ?\App\Services\Nium\DynamicConfirmation\DynamicProductionAdmission $dynamicProductionAdmission = null,
+        private readonly ?\App\Services\Nium\DynamicConfirmation\DynamicPreparationGetAttempt $preparationAttempt = null,
     ) {}
 
     public function get(string $path, array $query = [], ?User $user = null, ?int $relatedTransferId = null): Response
@@ -51,6 +61,28 @@ class ProviderHttpClient implements ProviderClient
     public function put(string $path, array $payload, ?User $user = null, ?int $relatedTransferId = null): Response
     {
         return $this->send('PUT', $path, $payload, $user, $relatedTransferId);
+    }
+
+    /** Dedicated non-financial quote path; the durable remittance claim guard stays separate. */
+    public function postExactDynamicReferenceQuote(string $path, User $user): Response
+    {
+        if ($this->serviceConfigKey !== 'nium' || $this->dynamicReferenceQuote === null || $this->dynamicPayoutClaim !== null) {
+            throw new RuntimeException('dynamic_quote_transport_binding_changed');
+        }
+        $json = $this->dynamicReferenceQuote->json();
+        // Shape/fence input only. No decoded numeric value is used for the wire.
+        $payload = json_decode($json, true, 64, JSON_THROW_ON_ERROR);
+        return $this->send('POST', $path, $payload, $user, null, $json);
+    }
+
+    public function postExactJson(string $path, string $json, User $user): Response
+    {
+        if ($this->dynamicPayoutClaim === null || $this->serviceConfigKey !== 'nium') {
+            throw new RuntimeException('Exact payout transport requires a durable dynamic claim.');
+        }
+        $payload = json_decode($json, true, 64, JSON_THROW_ON_ERROR); // Shape/fence only; wire uses original bytes.
+
+        return $this->send('POST', $path, $payload, $user, null, $json);
     }
 
     public function patch(string $path, array $payload, ?User $user = null, ?int $relatedTransferId = null): Response
@@ -81,16 +113,80 @@ class ProviderHttpClient implements ProviderClient
         return $baseUrl.'/'.ltrim($path, '/');
     }
 
+    /** A typed Dynamic reference quote cannot grant legacy locking or remittance authority. */
+    private function assertDynamicReferenceQuote(string $method, string $url, string $json,
+        ?User $user, ?int $relatedTransferId): void
+    {
+        OwnerFirst::outside();
+        $quote = $this->dynamicReferenceQuote;
+        $client = (string) config('services.nium.client_id');
+        $environment = DynamicPayoutEnvironment::configured();
+        if ($environment->identity === 'production') {
+            if ($this->dynamicProductionAdmission === null || $quote === null || $user === null) {
+                throw new RuntimeException('dynamic_live_admission_denied');
+            }
+            $this->dynamicProductionAdmission->assertQuote($quote, $user);
+        }
+        $path = '/api/v1/client/'.urlencode($client).'/quotes';
+        $environment->assertQuoteReferenceEndpoint($path, $client);
+        if ($this->serviceConfigKey !== 'nium' || $method !== 'POST' || $url !== $environment->origin.$path
+            || $user === null || $relatedTransferId !== null || $this->dynamicPayoutClaim !== null
+            || ($this->operationalContext['operation'] ?? null) !== 'dynamic_payout_reference_quote'
+            || $this->beforeDispatch === null || $quote === null || $quote->sourceCurrency !== 'USD'
+            || config('nium_dynamic_quotes.quote_contract_enabled', false) !== true
+            || ! (bool) config('services.nium.payout_fx_enabled', false)
+            || ExactProviderJson::decode($json) !== ExactProviderJson::decode($quote->json())
+            || app(NiumProviderAccountStateService::class)->assertEligible($user)->external_customer_id !== $quote->customer) {
+            throw new RuntimeException('dynamic_quote_transport_binding_changed');
+        }
+    }
+
     private function send(
         string $method,
         string $path,
         array $payload,
         ?User $user,
         ?int $relatedTransferId,
+        ?string $exactJson = null,
     ): Response {
+        OwnerFirst::outside();
+        if ($this->preparationAttempt !== null) {
+            // A GET-only capability cannot enter a financial POST or share a wire claim.
+            if ($this->beforeDispatch === null || $this->dynamicPayoutClaim !== null || $this->dynamicReferenceQuote !== null
+                || $this->dynamicProductionAdmission !== null || $this->readOnlyVirtualAccountReconciliation || $exactJson !== null) {
+                throw new RuntimeException('dynamic_eligibility_scope_changed');
+            }
+            $this->preparationAttempt->claim($this->serviceConfigKey, $method, $path, $payload,
+                $this->operationalContext['operation'] ?? null);
+        }
         $capturedRequestBody = null;
         $capturedRequestHeaders = [];
         $assignmentTarget = null;
+        $sgdLease = null;
+        $sgdQuote = false;
+        if ($this->dynamicReferenceQuote !== null) {
+            $this->assertDynamicReferenceQuote($method, $this->buildUrl($path),
+                $exactJson ?? json_encode($payload, JSON_THROW_ON_ERROR), $user, $relatedTransferId);
+        }
+        if ($this->serviceConfigKey === 'nium') {
+            $fence = app(\App\Services\Nium\NiumSgdAdmissionFence::class);
+            $kind = $fence->wireKind($method, $path, $payload, $relatedTransferId);
+            if ($kind === 'remittance' && $this->dynamicPayoutClaim === null) {
+                throw new NiumRemittanceDispatchHeldException(\App\Services\Nium\NiumSgdAdmissionFence::DISPATCH_HOLD);
+            }
+            if ($kind === 'quote' && $this->dynamicReferenceQuote === null) {
+                $sgdLease = $fence->acquire();
+                $fence->assertQuoteRequest($method, $path, $payload, $relatedTransferId, $this->headers['x-request-id'] ?? null, $this->provider->id);
+                $sgdQuote = true;
+            }
+        }
+        if ($this->dynamicPayoutClaim !== null) {
+            if ($this->serviceConfigKey !== 'nium' || $exactJson === null || DB::transactionLevel() !== 0
+                || DB::connection()->getPdo()->inTransaction()) {
+                throw new RuntimeException('Dynamic payout requires exact JSON outside a transaction.');
+            }
+            $this->dynamicPayoutClaim->authorize($method, $path, $exactJson, $this->headers, false);
+        }
         if ($this->readOnlyVirtualAccountReconciliation
             && ($this->serviceConfigKey !== 'nium' || $method !== 'GET'
                 || DB::transactionLevel() !== 0 || DB::connection()->getPdo()->inTransaction()
@@ -98,6 +194,21 @@ class ProviderHttpClient implements ProviderClient
             throw new RuntimeException('VA reconciliation requires read-only transport and authentication outside transactions.');
         }
         $request = $this->baseRequest();
+        if ($this->serviceConfigKey === 'nium' && $method === 'POST'
+            && in_array($this->operationalContext['operation'] ?? null, ['beneficiary_create', 'beneficiary_account_verification'], true)) {
+            $request = $request->withoutRedirecting()->retry(1, 0);
+        }
+        if ($this->preparationAttempt !== null) {
+            $timeout = $this->preparationAttempt->timeoutSeconds();
+            $request = $request->timeout($timeout)->connectTimeout($timeout)->withoutRedirecting()->retry(1, 0);
+        }
+        if ($this->dynamicPayoutClaim !== null) {
+            $request = $request->withoutRedirecting()->retry(1, 0)
+                ->beforeSending(function (Request $outgoing): void {
+                    $this->dynamicPayoutClaim->authorize($outgoing->method(), $outgoing->url(),
+                        $outgoing->body(), $outgoing->headers(), true);
+                });
+        }
         if ($this->singleDispatchAssignment) {
             if ($this->serviceConfigKey !== 'nium' || $method !== 'POST'
                 || ($this->operationalContext['operation'] ?? null) !== 'assign_payment_id'
@@ -110,6 +221,43 @@ class ProviderHttpClient implements ProviderClient
             // Authentication must not perform a token-acquisition POST; redirects cannot change target.
             $request = $request->withoutRedirecting()->retry(1, 0);
         }
+        if ($this->beforeDispatch !== null && $this->preparationAttempt === null) {
+            // Payout authorization is checked after authentication preparation,
+            // immediately before transport. Never redirect or automatically retry it.
+            $request = $request->withoutRedirecting()->retry(1, 0)
+                ->beforeSending($this->beforeDispatch);
+        }
+        if ($this->preparationAttempt !== null) {
+            // Only this typed GET path clamps options after its current authorization.
+            // Defaults and financial POST single-dispatch callbacks are unchanged.
+            $request = $request->withMiddleware(function (callable $handler): \Closure {
+                return function (\Psr\Http\Message\RequestInterface $outgoing, array $options) use ($handler) {
+                    $bound = (new Request($outgoing))->withData($options['laravel_data'] ?? []);
+                    ($this->beforeDispatch)($bound);
+                    $this->preparationAttempt->beforeSending($bound);
+                    $timeout = $this->preparationAttempt->timeoutSeconds();
+                    $options['timeout'] = $timeout;
+                    $options['connect_timeout'] = $timeout;
+                    $options['allow_redirects'] = false;
+                    return $handler($outgoing, $options);
+                };
+            });
+        }
+        if ($this->dynamicReferenceQuote !== null) {
+            $request = $request->withoutRedirecting()->retry(1, 0)
+                ->beforeSending(function (Request $outgoing) use ($user, $relatedTransferId): void {
+                    $this->assertDynamicReferenceQuote($outgoing->method(), $outgoing->url(),
+                        $outgoing->body(), $user, $relatedTransferId);
+                });
+        }
+        if ($sgdQuote) {
+            $request = $request->withoutRedirecting()->retry(1, 0)
+                ->beforeSending(function (Request $outgoing) use ($fence, $relatedTransferId): void {
+                    $fence->assertOpen();
+                    $fence->assertQuoteRequest($outgoing->method(), $outgoing->url(), $outgoing->data(),
+                        $relatedTransferId, $this->headers['x-request-id'] ?? null, $this->provider->id);
+                });
+        }
         if ($this->serviceConfigKey === 'nium') {
             $request = $request->beforeSending(function (Request $outgoing) use (&$capturedRequestBody, &$capturedRequestHeaders, &$assignmentTarget): void {
                 $capturedRequestBody = $outgoing->body();
@@ -119,6 +267,11 @@ class ProviderHttpClient implements ProviderClient
                 }
             });
         }
+        // Registered last: callbacks may take short local claims, but must return after commit.
+        $request = $request->beforeSending(static function (Request $outgoing): void {
+            OwnerFirst::outside();
+        });
+        OwnerFirst::outside();
         $url = $this->buildUrl($path);
         $startedAt = microtime(true);
         $startedAtUtc = CarbonImmutable::now('UTC');
@@ -126,7 +279,8 @@ class ProviderHttpClient implements ProviderClient
         try {
             $response = match ($method) {
                 'GET' => $request->get($url, $payload),
-                'POST' => $request->asJson()->post($url, $payload),
+                'POST' => $exactJson === null ? $request->asJson()->post($url, $payload)
+                    : $request->withBody($exactJson, 'application/json')->send('POST', $url),
                 'PUT' => $request->asJson()->put($url, $payload),
                 'PATCH' => $request->asJson()->patch($url, $payload),
                 'DELETE' => empty($payload) ? $request->delete($url) : $request->asJson()->delete($url, $payload),
@@ -203,6 +357,7 @@ class ProviderHttpClient implements ProviderClient
 
     private function resolveAuthHeaders(): array
     {
+        OwnerFirst::outside();
         $authConfig = (array) config("services.{$this->serviceConfigKey}.auth", []);
         $mode = strtolower((string) ($authConfig['mode'] ?? 'none'));
 
@@ -257,6 +412,9 @@ class ProviderHttpClient implements ProviderClient
         $tokenUrl = (string) ($authConfig['token_url'] ?? '');
         $request = Http::timeout((int) config("services.{$this->serviceConfigKey}.timeout", 30))
             ->acceptJson()
+            ->beforeSending(static function (Request $outgoing): void {
+                OwnerFirst::outside();
+            })
             ->asJson()
             ->withHeaders([
                 'x-api-key' => $apiKey,
@@ -325,6 +483,9 @@ class ProviderHttpClient implements ProviderClient
 
         $request = Http::timeout((int) config("services.{$this->serviceConfigKey}.timeout", 30))
             ->acceptJson()
+            ->beforeSending(static function (Request $outgoing): void {
+                OwnerFirst::outside();
+            })
             ->asForm();
 
         foreach ((array) ($authConfig['headers'] ?? []) as $headerName => $headerValue) {
@@ -384,6 +545,9 @@ class ProviderHttpClient implements ProviderClient
 
         $response = Http::timeout((int) config("services.{$this->serviceConfigKey}.timeout", 30))
             ->acceptJson()
+            ->beforeSending(static function (Request $outgoing): void {
+                OwnerFirst::outside();
+            })
             ->asForm()
             ->post(
                 $tokenUrl !== '' ? $this->buildUrl($tokenUrl) : $this->buildUrl($tokenEndpoint),
@@ -428,6 +592,9 @@ class ProviderHttpClient implements ProviderClient
 
         $response = Http::timeout((int) config("services.{$this->serviceConfigKey}.timeout", 30))
             ->acceptJson()
+            ->beforeSending(static function (Request $outgoing): void {
+                OwnerFirst::outside();
+            })
             ->get($this->buildUrl($tokenEndpoint), [
                 'app_id' => $appId,
                 'app_secret' => $appSecret,
@@ -576,7 +743,7 @@ class ProviderHttpClient implements ProviderClient
         ];
 
         try {
-            DB::transaction(function () use (
+            $persist = function () use (
                 $attributes,
                 $method,
                 $url,
@@ -601,7 +768,28 @@ class ProviderHttpClient implements ProviderClient
                     responseReceived: $response !== null,
                     assignmentTarget: $assignmentTarget,
                 );
-            }, 3);
+            };
+            $owners = array_values(array_filter([$attributes['user_id']]));
+            $related = $attributes['related_transfer_id'] === null ? null
+                : \App\Models\Transfer::query()->useWritePdo()->findOrFail($attributes['related_transfer_id']);
+            if ($related !== null) $owners[] = $related->user_id;
+            $persistBound = function () use ($persist, $related, $attributes): void {
+                if ($related !== null) {
+                    $locked = \App\Models\Transfer::query()->lockForUpdate()->findOrFail($related->id);
+                    if ((string) $locked->user_id !== (string) $related->user_id
+                        || (string) $locked->provider_id !== (string) $related->provider_id
+                        || (string) $locked->provider_id !== (string) $attributes['provider_id']) {
+                        throw new \App\Services\Wallet\Concurrency\OwnerBindingChanged('API evidence transfer binding changed.');
+                    }
+                }
+                IntegrationProvider::query()->whereKey($attributes['provider_id'])->lock('for key share')->firstOrFail();
+                $persist();
+            };
+            if ($owners === []) {
+                DB::transaction($persistBound, 1);
+            } else {
+                OwnerFirst::users($owners, $persistBound, 3);
+            }
         } catch (Throwable $exception) {
             throw new NiumEvidencePersistenceException([
                 'client_hash_id' => $attributes['client_hash_id'],

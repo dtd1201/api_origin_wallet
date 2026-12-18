@@ -8,18 +8,20 @@ use App\Models\Beneficiary;
 use App\Models\IntegrationProvider;
 use App\Models\User;
 use App\Services\Integrations\ProviderBeneficiaryManager;
+use App\Services\Integrations\BeneficiaryOperationConflict;
+use App\Services\Integrations\BeneficiaryCreateIntentStatus;
+use App\Models\BeneficiaryOperation;
 use App\Services\Nium\NiumBeneficiaryPayoutMethodResolver;
 use App\Services\Nium\NiumBeneficiaryService;
 use App\Services\Nium\NiumBeneficiaryWriteException;
 use App\Services\Nium\NiumUnsupportedBeneficiaryCorridor;
+use App\Support\BeneficiaryEditFields;
 use App\Support\PrimaryProvider;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
-use InvalidArgumentException;
-use RuntimeException;
+use Throwable;
 
 class BeneficiaryController extends Controller
 {
@@ -43,6 +45,7 @@ class BeneficiaryController extends Controller
             'provider_id' => ['required', 'exists:integration_providers,id'],
             'beneficiary_type' => ['required', 'string', 'max:20'],
             'country_code' => ['required', 'string', 'size:2'],
+            'bank_country_code' => ['sometimes', 'nullable', 'string', 'regex:/^[A-Z]{2}$/D'],
             'currency' => ['required', 'string', 'size:3'],
             'payout_method' => ['required', 'string', 'max:50'],
         ]);
@@ -50,13 +53,14 @@ class BeneficiaryController extends Controller
         abort_unless($provider->code === 'nium', 422, 'Beneficiary requirements are available for Nium only.');
         $beneficiary = new Beneficiary([
             ...$validated,
+            'user_id' => $user->id,
             'raw_data' => ['nium' => ['payoutMethod' => $validated['payout_method']]],
         ]);
         $beneficiary->setRelation('user', $user);
 
         try {
             $provider->assertSupportsCapability('beneficiary');
-            [, $schema] = $service->requirements($beneficiary);
+            [, $schema] = $service->requirements($beneficiary, standard: true);
 
             return response()->json([
                 'dimensions' => $schema->dimensions,
@@ -78,11 +82,12 @@ class BeneficiaryController extends Controller
             'provider_id' => ['required', 'exists:integration_providers,id'],
             'beneficiary_type' => ['required', 'in:individual,personal,business,company,corporate'],
             'country_code' => ['required', 'string', 'size:2'],
+            'bank_country_code' => ['sometimes', 'nullable', 'string', 'regex:/^[A-Z]{2}$/D'],
             'currency' => ['required', 'string', 'size:3'],
         ]);
         $provider = PrimaryProvider::resolveForRequest((int) $validated['provider_id']);
         abort_unless($provider->code === 'nium', 422, 'Payout method discovery is available for Nium only.');
-        $beneficiary = new Beneficiary($validated);
+        $beneficiary = new Beneficiary([...$validated, 'user_id' => $user->id]);
         $beneficiary->setRelation('user', $user);
 
         try {
@@ -90,7 +95,8 @@ class BeneficiaryController extends Controller
 
             return response()->json([
                 ...$validated, 'provider_id' => $provider->id,
-                'payout_methods' => $service->payoutMethods($beneficiary),
+                'destination_country_code' => $beneficiary->destinationCountry(),
+                'payout_methods' => $service->payoutMethods($beneficiary, standard: true),
             ]);
         } catch (NiumUnsupportedBeneficiaryCorridor) {
             return response()->json(['code' => 'beneficiary_corridor_unsupported', 'message' => 'No supported bank payout method is available for this country, currency and beneficiary type.'], 422);
@@ -102,6 +108,7 @@ class BeneficiaryController extends Controller
     public function store(Request $request, User $user, ProviderBeneficiaryManager $manager): JsonResponse
     {
         $validated = $request->validate([
+            'client_request_id' => ['sometimes', 'uuid'],
             'provider_id' => ['sometimes', 'nullable', 'exists:integration_providers,id'],
             'external_beneficiary_id' => ['prohibited'],
             'beneficiary_type' => ['required', 'string', 'max:20'],
@@ -110,6 +117,7 @@ class BeneficiaryController extends Controller
             'email' => ['nullable', 'email', 'max:255'],
             'phone' => ['nullable', 'string', 'max:30'],
             'country_code' => ['required', 'string', 'size:2'],
+            'bank_country_code' => ['sometimes', 'nullable', 'string', 'regex:/^[A-Z]{2}$/D'],
             'currency' => ['required', 'string', 'size:3'],
             'bank_name' => ['nullable', 'string', 'max:255'],
             'bank_code' => ['nullable', 'string', 'max:100'],
@@ -152,24 +160,44 @@ class BeneficiaryController extends Controller
             $provider = PrimaryProvider::resolveForRequest(isset($validated['provider_id']) ? (int) $validated['provider_id'] : null);
             $validated['provider_id'] = $provider->id;
 
-            $beneficiary = DB::transaction(function () use ($user, $provider, $validated, $manager): Beneficiary {
-                $provider->assertSupportsCapability('beneficiary');
-                $beneficiary = $user->beneficiaries()->create([
-                    ...$validated,
-                    'status' => 'pending',
-                ]);
-
-                return $manager->createBeneficiary($provider, $beneficiary->load('user'));
-            });
-        } catch (RuntimeException|InvalidArgumentException|ValidationException $exception) {
+            $clientRequestId = $validated['client_request_id'] ?? null;
+            if ($provider->code === 'nium' && $clientRequestId === null) {
+                throw ValidationException::withMessages(['client_request_id' => 'A stable creation request identifier is required. Refresh the beneficiary form before saving.']);
+            }
+            unset($validated['client_request_id']);
+            $beneficiary = $manager->createForUser($provider, $user, $validated, $provider->code === 'nium' ? $clientRequestId : null);
+        } catch (Throwable $exception) {
+            if ($exception instanceof BeneficiaryCreateIntentStatus) {
+                return response()->json(['message' => $exception->getMessage(), 'retryable' => false,
+                    'code' => $exception->payloadConflict ? 'beneficiary_create_intent_mismatch' : 'beneficiary_create_intent_status',
+                    'operation_id' => $exception->operationId, 'operation_state' => $exception->state,
+                    'creation_intent_can_reset' => $exception->canReplace], 409);
+            }
             if ($exception instanceof ValidationException) {
+                if (isset($clientRequestId, $provider)) {
+                    $operation = BeneficiaryOperation::query()->where('user_id', $user->id)->where('provider_id', $provider->id)
+                        ->where('client_request_id', strtolower($clientRequestId))->first();
+                    if ($operation?->state === 'rejected' && empty($operation->dispatch_steps)) {
+                        return response()->json(['message' => $exception->getMessage(), 'errors' => $exception->errors(),
+                            'creation_intent_can_reset' => true], 422);
+                    }
+                }
                 throw $exception;
             }
 
-            return $this->providerFailureResponse($exception, 'create', $user->id);
+            $response = $this->providerFailureResponse($exception, 'create', $user->id);
+            if (isset($clientRequestId, $provider)) {
+                $operation = BeneficiaryOperation::query()->where('user_id', $user->id)->where('provider_id', $provider->id)
+                    ->where('client_request_id', strtolower($clientRequestId))->first();
+                $data = $response->getData(true);
+                $data['message'] = 'Unable to create this beneficiary. This request was not retried automatically.';
+                $data['creation_intent_can_reset'] = $operation?->state === 'rejected' && empty($operation->dispatch_steps);
+                $response->setData($data);
+            }
+            return $response;
         }
 
-        return response()->json((new BeneficiaryResource($beneficiary))->resolve(), 201);
+        return response()->json((new BeneficiaryResource($beneficiary))->resolve(), $beneficiary->creationIntentReplay ? 200 : 201);
     }
 
     public function update(
@@ -189,6 +217,7 @@ class BeneficiaryController extends Controller
             'email' => ['sometimes', 'nullable', 'email', 'max:255'],
             'phone' => ['sometimes', 'nullable', 'string', 'max:30'],
             'country_code' => ['sometimes', 'string', 'size:2'],
+            'bank_country_code' => ['sometimes', 'nullable', 'string', 'regex:/^[A-Z]{2}$/D'],
             'currency' => ['sometimes', 'string', 'size:3'],
             'bank_name' => ['sometimes', 'nullable', 'string', 'max:255'],
             'bank_code' => ['sometimes', 'nullable', 'string', 'max:100'],
@@ -228,22 +257,25 @@ class BeneficiaryController extends Controller
         ]);
 
         try {
-            $beneficiary = DB::transaction(function () use ($beneficiary, $validated, $manager, $payoutMethods): Beneficiary {
-                $beneficiary = Beneficiary::query()->lockForUpdate()->findOrFail($beneficiary->id);
-                $provider = IntegrationProvider::query()->findOrFail($beneficiary->provider_id);
+            $provider = IntegrationProvider::query()->findOrFail($beneficiary->provider_id);
+            $beneficiary = $manager->updateForUser($provider, $beneficiary, function (Beneficiary $beneficiary) use ($validated, $provider, $payoutMethods): void {
+                $replacesRouting = is_array(data_get($validated, 'raw_data.nium.routingInfo'));
+                if ($provider->code === 'nium') {
+                    $validated['raw_data'] = BeneficiaryEditFields::mergeUpdate(
+                        $beneficiary, (array) ($validated['raw_data'] ?? []), $payoutMethods->resolve($beneficiary),
+                    );
+                }
                 if ($provider->code === 'nium' && filled($beneficiary->external_beneficiary_id)) {
                     $this->assertRegisteredCorridorUnchanged($beneficiary, $validated, $payoutMethods);
                 }
-                if ($provider->code === 'nium' && is_array(data_get($validated, 'raw_data.nium.routingInfo'))) {
+                if ($provider->code === 'nium' && $replacesRouting) {
                     // A full typed routing replacement also clears obsolete legacy columns.
                     $validated += ['bank_code' => null, 'branch_code' => null, 'swift_bic' => null];
                 }
-                $beneficiary->update($validated);
-                $provider->assertSupportsCapability('beneficiary');
-
-                return $manager->updateBeneficiary($provider, $beneficiary->fresh()->load('user'));
-            });
-        } catch (RuntimeException|InvalidArgumentException $exception) {
+                $beneficiary->fill($validated);
+            }, $validated);
+        } catch (Throwable $exception) {
+            if ($exception instanceof ValidationException) throw $exception;
             return $this->providerFailureResponse($exception, 'update', $user->id, $beneficiary->id);
         }
 
@@ -255,13 +287,10 @@ class BeneficiaryController extends Controller
         abort_unless($beneficiary->user_id === $user->id, 404);
 
         try {
-            DB::transaction(function () use ($beneficiary, $manager): void {
-                $provider = IntegrationProvider::query()->findOrFail($beneficiary->provider_id);
-                $provider->assertSupportsCapability('beneficiary');
-                $manager->deleteBeneficiary($provider, $beneficiary->load('user'));
-                $beneficiary->delete();
-            });
-        } catch (RuntimeException|InvalidArgumentException $exception) {
+            $provider = IntegrationProvider::query()->findOrFail($beneficiary->provider_id);
+            $provider->assertSupportsCapability('beneficiary');
+            $manager->deleteBeneficiary($provider, $beneficiary);
+        } catch (Throwable $exception) {
             return $this->providerFailureResponse($exception, 'delete', $user->id, $beneficiary->id);
         }
 
@@ -271,12 +300,18 @@ class BeneficiaryController extends Controller
     private function assertRegisteredCorridorUnchanged(Beneficiary $beneficiary, array $changes, NiumBeneficiaryPayoutMethodResolver $methods): void
     {
         $errors = [];
-        $message = 'A registered NIUM beneficiary cannot change country, currency, legal type, provider or payout method. Add a new beneficiary separately for different payment details.';
+        $message = 'A registered NIUM beneficiary cannot change beneficiary or bank country, currency, legal type, provider or payout method. Add a new beneficiary separately for different payment details.';
         foreach (['provider_id', 'beneficiary_type', 'country_code', 'currency'] as $field) {
             if (array_key_exists($field, $changes)
                 && strtoupper((string) $changes[$field]) !== strtoupper((string) $beneficiary->{$field})) {
                 $errors[$field] = $message;
             }
+        }
+        // Preserve both the selected destination and whether bank country was
+        // actually recorded. A legacy null is not permission to rewrite history.
+        if (array_key_exists('bank_country_code', $changes)
+            && $changes['bank_country_code'] !== $beneficiary->bank_country_code) {
+            $errors['bank_country_code'] = $message;
         }
         $saved = $methods->resolve($beneficiary);
         if ($saved === null) {
@@ -297,7 +332,7 @@ class BeneficiaryController extends Controller
     }
 
     private function providerFailureResponse(
-        RuntimeException|InvalidArgumentException $exception,
+        Throwable $exception,
         string $operation,
         int $userId,
         ?int $beneficiaryId = null,
@@ -307,14 +342,15 @@ class BeneficiaryController extends Controller
             'user_id' => $userId,
             'beneficiary_id' => $beneficiaryId,
             'exception' => $exception::class,
-            // This runs after the transaction rollback, which also removes provider audit rows.
             ...($exception instanceof NiumBeneficiaryWriteException
                 ? ['provider_diagnostic' => $exception->safeDiagnostic]
                 : []),
         ]);
 
         return response()->json([
-            'message' => "Unable to {$operation} beneficiary with the selected provider. Review the details and try again.",
-        ], 422);
+            'message' => "Unable to {$operation} beneficiary with the selected provider. The operation requires review before another provider attempt.",
+            'retryable' => false,
+            'code' => $exception instanceof BeneficiaryOperationConflict ? 'beneficiary_operation_unresolved' : 'beneficiary_operation_failed',
+        ], $exception instanceof BeneficiaryOperationConflict ? 409 : 422);
     }
 }

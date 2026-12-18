@@ -2,7 +2,9 @@
 
 namespace App\Services\Nium;
 
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Models\AuditLog;
+use App\Models\Balance;
 use App\Models\KycProviderSubmission;
 use App\Models\User;
 use App\Models\UserProviderAccount;
@@ -35,23 +37,29 @@ class NiumProviderAccountStateService
         ?string $ipAddress = null,
         ?string $userAgent = null,
         ?string $requestId = null,
+        ?array $expectedKycMetadata = null,
     ): UserProviderAccount {
-        try {
-            return DB::transaction(function () use ($providerAccount, $payload, $source): UserProviderAccount {
-                $providerAccount = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
-                $this->assertNotReservedIncompleteCustomerRetryFixture($providerAccount);
-
-                return $this->applyAuthenticatedStateToLockedAccount(
-                    $providerAccount,
-                    $payload,
-                    $source,
+        return OwnerFirst::account($providerAccount, function ($context) use ($providerAccount, $payload, $source, $ipAddress, $userAgent, $requestId, $expectedKycMetadata): UserProviderAccount {
+            $providerAccount = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
+            $this->assertNotReservedIncompleteCustomerRetryFixture($providerAccount);
+            if ($expectedKycMetadata !== null && $expectedKycMetadata !== self::kycMetadataSnapshot($providerAccount)) {
+                throw new RuntimeException('Nium KYC state changed during customer retrieval; a fresh retrieval is required.');
+            }
+            try {
+                return $this->applyAuthenticatedStateToLockedAccount($providerAccount, $payload, $source);
+            } catch (NiumProviderIdConflictException $exception) {
+                app(\App\Services\Wallet\Concurrency\OwnerFirstTransactions::class)->afterRollback(
+                    $context,
+                    fn () => $this->quarantineConflict($providerAccount, $exception, $source, $ipAddress, $userAgent, $requestId),
                 );
-            });
-        } catch (NiumProviderIdConflictException $exception) {
-            $this->quarantineConflict($providerAccount, $exception, $source, $ipAddress, $userAgent, $requestId);
+                throw $exception;
+            }
+        });
+    }
 
-            throw $exception;
-        }
+    public static function kycMetadataSnapshot(UserProviderAccount $account): array
+    {
+        return Arr::only((array) $account->metadata, ['nium_entity_kyc_states', 'nium_submit_kyc_attempts']);
     }
 
     public function applyRestrictiveNotification(
@@ -59,7 +67,7 @@ class NiumProviderAccountStateService
         array $payload,
         string $source,
     ): UserProviderAccount {
-        return DB::transaction(function () use ($providerAccount, $payload, $source): UserProviderAccount {
+        return OwnerFirst::account($providerAccount, function () use ($providerAccount, $payload, $source): UserProviderAccount {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $status = $this->safeValues->providerStatus($this->stringValue($payload, ['status']));
             $subStatus = $this->safeValues->providerSubStatus($this->stringValue($payload, ['subStatus']));
@@ -111,7 +119,7 @@ class NiumProviderAccountStateService
         string $source,
         ?string $requestId = null,
     ): UserProviderAccount {
-        return DB::transaction(function () use ($providerAccount, $reason, $source, $requestId): UserProviderAccount {
+        return OwnerFirst::account($providerAccount, function () use ($providerAccount, $reason, $source, $requestId): UserProviderAccount {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $before = $this->auditState($account);
             $account->update([
@@ -143,7 +151,7 @@ class NiumProviderAccountStateService
 
     public function markWriteOutcomeUnknown(UserProviderAccount $providerAccount): UserProviderAccount
     {
-        return DB::transaction(function () use ($providerAccount): UserProviderAccount {
+        return OwnerFirst::account($providerAccount, function () use ($providerAccount): UserProviderAccount {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $metadata = (array) ($account->metadata ?? []);
             $metadata['is_resubmission_allowed'] = false;
@@ -159,10 +167,12 @@ class NiumProviderAccountStateService
         });
     }
 
-    public function claimCustomerCreate(UserProviderAccount $providerAccount): ?UserProviderAccount
+    public function claimCustomerCreate(UserProviderAccount $providerAccount, ?string $approvalRevision = null): ?UserProviderAccount
     {
-        return DB::transaction(function () use ($providerAccount): ?UserProviderAccount {
+        return OwnerFirst::account($providerAccount, function () use ($providerAccount, $approvalRevision): ?UserProviderAccount {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
+            $user = $account->user()->firstOrFail();
+            $user->kycProfile()->lockForUpdate()->firstOrFail();
 
             if (
                 filled($account->external_customer_id)
@@ -176,19 +186,23 @@ class NiumProviderAccountStateService
                 return null;
             }
 
+            $evidence = app(\App\Services\Compliance\ComplianceEvidenceService::class);
+            $approvalRevision ??= $evidence->approvalRevision($user, $account->provider);
+            $ticket = $evidence->reserveOperation((int) $user->id, (int) $account->provider_id,
+                $approvalRevision, 'customer_create', (string) $account->external_reference);
             $account->update([
                 'reconciliation_status' => 'pending',
                 'reconciliation_error' => self::CUSTOMER_CREATE_SUBMITTING,
                 'reconciliation_requested_at' => now(),
             ]);
 
-            return $account->fresh();
-        }, 3);
+            return $account->fresh()->setRelation('kycOperationReservation', $ticket);
+        }, attempts: 3);
     }
 
     public function markCustomerCreateRejected(UserProviderAccount $providerAccount): UserProviderAccount
     {
-        return DB::transaction(function () use ($providerAccount): UserProviderAccount {
+        return OwnerFirst::account($providerAccount, function () use ($providerAccount): UserProviderAccount {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $metadata = (array) ($account->metadata ?? []);
             $metadata['is_resubmission_allowed'] = true;
@@ -233,20 +247,10 @@ class NiumProviderAccountStateService
         array $payload,
         string $source,
     ): UserProviderAccount {
-        return DB::transaction(function () use ($providerAccount, $payload, $source): UserProviderAccount {
+        return OwnerFirst::account($providerAccount, function () use ($providerAccount, $payload, $source): UserProviderAccount {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $before = $this->auditState($account);
-            $entityStates = (array) Arr::get((array) $account->metadata, 'nium_entity_kyc_states', []);
-
-            if (isset($payload['kycStatus'])) {
-                $entityKey = (string) ($payload['referenceId'] ?? $payload['entityType'] ?? 'customer');
-                $entityStates['ref_'.$this->safeValues->fingerprint($entityKey)] = array_filter([
-                    'kyc_status' => $this->safeValues->kycStatus($payload['kycStatus']),
-                    'kyc_mode' => $this->safeValues->kycMode($payload['kycMode'] ?? null),
-                    'entity_type' => $this->safeValues->entityType($payload['entityType'] ?? null),
-                    'updated_at' => now()->toISOString(),
-                ], static fn ($value) => $value !== null && $value !== '');
-            }
+            $entityStates = $this->authenticatedStateProjector->entityStates($account, $payload, $source);
 
             $complianceStatus = $this->complianceStatus($payload, $account);
             $oddStatus = $this->oddStatus($payload, $account);
@@ -291,6 +295,27 @@ class NiumProviderAccountStateService
         }
 
         return $providerAccount;
+    }
+
+    /** Dynamic-only: resolve the account owning the selected USD wallet, never the newest account. */
+    public function assertEligibleForWallet(User $user, Balance $wallet): UserProviderAccount
+    {
+        if ((string) $wallet->user_id !== (string) $user->id || $wallet->currency !== 'USD'
+            || ! is_string($wallet->external_account_id) || $wallet->external_account_id === '') {
+            throw new RuntimeException('dynamic_usd_wallet_unavailable');
+        }
+        $accounts = $user->providerAccounts()->where('provider_id', $wallet->provider_id)
+            ->where('external_account_id', $wallet->external_account_id)->limit(2)->get();
+        if ($accounts->count() !== 1) {
+            throw new RuntimeException('dynamic_usd_wallet_unavailable');
+        }
+        $account = $accounts->sole();
+        if ($account->provider?->code !== 'nium' || $account->provider?->status !== 'active'
+            || ! $this->isEligibleAccount($account, true)) {
+            throw new RuntimeException('dynamic_provider_account_ineligible');
+        }
+
+        return $account;
     }
 
     /**
@@ -401,6 +426,9 @@ class NiumProviderAccountStateService
         $providerAccount = $providerAccount->fresh();
 
         $this->syncSubmission($providerAccount);
+        if (in_array($source, ['nium_v5_customer_get_response', 'nium_v5_customer_list_response', 'nium_v5_duplicate_external_id_recovery'], true)) {
+            app(\App\Services\Compliance\ComplianceEvidenceService::class)->reconcileCustomerCreation($providerAccount);
+        }
 
         $after = $this->auditState($providerAccount);
 
@@ -476,9 +504,24 @@ class NiumProviderAccountStateService
         KycProviderSubmission $submission,
         UserProviderAccount $providerAccount,
     ): void {
-        $submission->update(
-            $this->authenticatedStateProjector->submissionUpdates($providerAccount),
-        );
+        $updates = $this->authenticatedStateProjector->submissionUpdates(
+                $providerAccount,
+                (array) $submission->metadata,
+            );
+        $protected = \Illuminate\Support\Arr::only((array) $submission->metadata,
+            ['kyc_approval', 'kyc_approval_history', 'kyc_operations', 'previous_submission', 'invalidation_history', 'manual_initiation_history']);
+        $updates['metadata'] = [...$updates['metadata'], ...$protected];
+        // Provider facts remain on the account/evidence/audit. They never revive an invalidated local approval.
+        if (! \App\Models\KycProfile::query()->whereKey($submission->kyc_profile_id)->where('user_id', $submission->user_id)
+                ->whereIn('status', ['approved', 'verified'])->exists()
+            || (isset($protected['kyc_approval']) && (($protected['kyc_approval']['active'] ?? null) !== true
+            || ! \App\Models\KycProfile::query()->whereKey($submission->kyc_profile_id)->where('user_id', $submission->user_id)
+                ->whereIn('status', ['approved', 'verified'])
+                ->where('metadata->kyc_approval_revision', $protected['kyc_approval']['revision'] ?? '')->exists()))) {
+            $submission->update(['metadata' => $updates['metadata']]);
+            return;
+        }
+        $submission->update($updates);
     }
 
     private function auditState(UserProviderAccount $providerAccount): array
@@ -531,7 +574,7 @@ class NiumProviderAccountStateService
             throw new RuntimeException('Invalid Nium identifier conflict field.');
         }
 
-        DB::transaction(function () use ($providerAccount, $exception, $source, $requestId, $safeField): void {
+        OwnerFirst::account($providerAccount, function () use ($providerAccount, $exception, $source, $requestId, $safeField): void {
             $account = UserProviderAccount::query()->lockForUpdate()->findOrFail($providerAccount->id);
             $before = $this->auditState($account);
             $account->update([

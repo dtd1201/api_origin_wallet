@@ -2,6 +2,7 @@
 
 namespace App\Services\Wallet;
 
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Models\Transfer;
 use App\Models\TransferApproval;
 use App\Models\User;
@@ -13,6 +14,9 @@ class TransferApprovalService
 {
     public function requiresApproval(Transfer $transfer): bool
     {
+        if (\App\Services\Nium\NiumTransferReviewService::applies($transfer)) {
+            return true;
+        }
         if (! (bool) config('wallet.transfer_controls.require_admin_approval', true)) {
             return false;
         }
@@ -29,6 +33,9 @@ class TransferApprovalService
 
     public function ensureApprovedForSubmission(Transfer $transfer): void
     {
+        if (\App\Services\Nium\NiumTransferReviewService::applies($transfer)) {
+            throw new RuntimeException(\App\Services\Nium\NiumSgdAdmissionFence::DISPATCH_HOLD);
+        }
         if (! $this->requiresApproval($transfer)) {
             return;
         }
@@ -45,6 +52,8 @@ class TransferApprovalService
 
         $hasApproval = $transfer->approvals->contains(
             fn (TransferApproval $approval): bool => $approval->action === 'approved'
+                && (! \App\Services\Nium\NiumTransferReviewService::applies($transfer)
+                    || $approval->approver_user_id !== $transfer->user_id)
         );
 
         if (! $hasApproval) {
@@ -54,36 +63,76 @@ class TransferApprovalService
 
     public function approve(Transfer $transfer, User $approver, ?string $note = null, ?ProviderTransferManager $manager = null): Transfer
     {
-        $shouldAutoSubmit = false;
-        $approved = DB::transaction(function () use ($transfer, $approver, $note, &$shouldAutoSubmit): Transfer {
+        OwnerFirst::outside();
+        $sgdLocal = \App\Services\Nium\NiumTransferReviewService::applies($transfer);
+        $admissionLease = $sgdLocal ? app(\App\Services\Nium\NiumSgdAdmissionFence::class)->acquire() : null;
+        if ($sgdLocal) {
+            if ($approver->id === $transfer->user_id || $approver->status !== 'active' || ! $approver->isAdmin()
+                || ! $approver->hasPermission('transfers.approve')) {
+                throw new RuntimeException('An active independent Admin with transfer approval permission is required.');
+            }
+        }
+        [$approved, $shouldAutoSubmit] = OwnerFirst::transfer($transfer, function () use ($transfer, $approver, $note, $sgdLocal): array {
+            $approver = User::query()->findOrFail($approver->id);
             $transfer = Transfer::query()
                 ->whereKey($transfer->id)
                 ->lockForUpdate()
                 ->firstOrFail();
 
             if ($transfer->status === 'approved') {
-                return $transfer->fresh(['approvals.approver', 'beneficiary', 'sourceBankAccount']);
+                if ($sgdLocal) {
+                    app(\App\Services\Nium\NiumSgdLocalPayoutAuthorization::class)->assertApproved($transfer);
+                }
+
+                return [$transfer->fresh(['approvals.approver', 'beneficiary', 'sourceBankAccount']), false];
             }
 
             if (in_array($transfer->status, ['pending', 'submitting', 'submission_unknown', 'failed'], true)) {
-                return $transfer->fresh(['approvals.approver', 'beneficiary', 'sourceBankAccount']);
+                return [$transfer->fresh(['approvals.approver', 'beneficiary', 'sourceBankAccount']), false];
             }
 
             if (! in_array($transfer->status, ['draft', 'approval_required'], true)) {
                 throw new RuntimeException('This transfer cannot be approved in its current status.');
             }
 
-            $transfer->approvals()->create([
+            if ($transfer->provider?->code === 'nium'
+                && (array_key_exists(\App\Services\Nium\NiumStandardUsdSwiftAdmission::KEY, (array) $transfer->raw_data)
+                    || app(\App\Services\Nium\NiumStandardUsdSwiftAdmission::class)->candidate($transfer->beneficiary))) {
+                // Revalidate the sealed Standard instruction and its retained
+                // customer binding under the owner locks; no acquisition here.
+                app(\App\Services\Nium\NiumStandardUsdSwiftAdmission::class)->assertTransfer($transfer);
+            }
+
+            $snapshot = null;
+            if ($sgdLocal) {
+                if ($approver->id === $transfer->user_id || $approver->status !== 'active'
+                    || ! $approver->isAdmin() || ! $approver->hasPermission('transfers.approve')
+                    || $transfer->provider_operation_key !== null
+                    || filled($transfer->external_transfer_id) || filled($transfer->external_payment_id)) {
+                    throw new RuntimeException('An undispatched instruction and an active independent Admin are required.');
+                }
+                $snapshot = app(\App\Services\Nium\NiumSgdLocalPayoutWorkflow::class)->assertRequestedReview($transfer);
+            }
+
+            $approval = $transfer->approvals()->create([
                 'approver_user_id' => $approver->id,
                 'action' => 'approved',
                 'note' => $note,
             ]);
 
-            $shouldAutoSubmit = $transfer->status === 'approval_required';
-            $transfer->update(['status' => 'approved']);
+            $shouldAutoSubmit = ! $sgdLocal && $transfer->status === 'approval_required';
+            $fields = ['status' => 'approved'];
+            if ($sgdLocal) {
+                $raw = $transfer->raw_data;
+                $raw['sgd_local_approval'] = $snapshot;
+                $raw['sgd_local_workflow']['approval_id'] = $approval->id;
+                $raw['sgd_local_workflow']['state'] = 'approved';
+                $fields['raw_data'] = $raw;
+            }
+            $transfer->update($fields);
 
-            return $transfer->fresh(['approvals.approver', 'beneficiary', 'sourceBankAccount']);
-        });
+            return [$transfer->fresh(['approvals.approver', 'beneficiary', 'sourceBankAccount']), $shouldAutoSubmit];
+        }, [$approver->id]);
 
         $approved->loadMissing('provider');
         if ($shouldAutoSubmit && $manager !== null && strtolower((string) $approved->provider?->code) === 'nium') {
@@ -95,7 +144,7 @@ class TransferApprovalService
 
     public function reject(Transfer $transfer, User $approver, ?string $note = null): Transfer
     {
-        return DB::transaction(function () use ($transfer, $approver, $note): Transfer {
+        return OwnerFirst::transfer($transfer, function () use ($transfer, $approver, $note): Transfer {
             $transfer = Transfer::query()
                 ->whereKey($transfer->id)
                 ->lockForUpdate()
@@ -105,21 +154,37 @@ class TransferApprovalService
                 throw new RuntimeException('This transfer cannot be rejected in its current status.');
             }
 
-            $transfer->approvals()->create([
+            if (filled($transfer->provider_operation_key) || filled($transfer->external_transfer_id)
+                || filled($transfer->external_payment_id) || $transfer->submitted_at !== null
+                || $transfer->provider_status_at !== null) {
+                throw new RuntimeException('A submitted transfer cannot be rejected or have its hold released.');
+            }
+            if (! config('wallet.ledger.enabled', true)
+                && (\App\Models\LedgerEntry::query()->where('source_type', 'transfer')
+                    ->where('source_id', (string) $transfer->id)->exists()
+                    || isset($transfer->raw_data['wallet']['hold_reference']))) {
+                throw new RuntimeException('A financial hold cannot be rejected while the ledger is disabled.');
+            }
+
+            app(LedgerService::class)->assertTransferHoldReleasable($transfer);
+            $receipt = $transfer->approvals()->create([
                 'approver_user_id' => $approver->id,
                 'action' => 'rejected',
                 'note' => $note,
             ]);
 
-            $transfer->update([
+            if (! $receipt->exists) throw new RuntimeException('Rejection receipt was not persisted.');
+            if (! $transfer->update([
                 'status' => 'rejected',
                 'failure_code' => 'admin_rejected',
                 'failure_reason' => $note ?: 'Transfer rejected by admin.',
                 'completed_at' => now(),
-            ]);
+            ])) throw new RuntimeException('Rejection status was not persisted.');
+
+            app(LedgerService::class)->releaseTransferHold($transfer, 'Transfer rejected by admin.');
 
             return $transfer->fresh(['approvals.approver', 'beneficiary', 'sourceBankAccount']);
-        });
+        }, [$approver->id]);
     }
 
     private function compare(mixed $left, mixed $right): int

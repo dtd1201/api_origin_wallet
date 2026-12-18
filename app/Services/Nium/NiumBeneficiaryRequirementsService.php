@@ -15,26 +15,27 @@ final class NiumBeneficiaryRequirementsService
 
     public function __construct(private readonly NiumService $niumService) {}
 
-    public function requirements(User $user, array $selectedCorridor): NiumBeneficiaryRequirementsResult
+    public function requirements(User $user, array $selectedCorridor, ?array $scope = null): NiumBeneficiaryRequirementsResult
     {
         $dimensions = $this->dimensions($selectedCorridor);
         $routingTypes = $this->routingTypes($selectedCorridor['routingCodeType'] ?? []);
-        $key = 'nium:beneficiary-requirements:v3:'.hash('sha256', json_encode([
+        $key = ($scope === null ? 'nium:beneficiary-requirements:v3:' : 'nium:beneficiary-requirements:v4:').hash('sha256', json_encode([
             $dimensions, $routingTypes, NiumBeneficiaryService::CLIENT_LEGAL_ENTITY, hash('sha256', $this->niumService->clientId()),
             hash('sha256', (string) config('services.nium.beneficiary_validation_schema_endpoint', '')),
+            ...($scope === null ? [] : [$scope]),
         ], JSON_THROW_ON_ERROR));
 
         $status = null;
         try {
-            $normalized = Cache::remember($key, (int) config('services.nium.beneficiary_requirements_cache_seconds', 3600), function () use ($user, $dimensions, $routingTypes, &$status): array {
+            $normalized = Cache::remember($key, (int) config('services.nium.beneficiary_requirements_cache_seconds', 3600), function () use ($user, $dimensions, $routingTypes, $scope, $key, &$status): array {
                 $endpoint = (string) config('services.nium.beneficiary_validation_schema_endpoint', '');
                 if ($endpoint === '') {
                     throw new RuntimeException('Nium beneficiary validation-schema endpoint is not configured.');
                 }
                 $response = $this->niumService->get(
                     $this->niumService->path($endpoint, [
-                        'client' => $this->niumService->clientId(),
-                        'customer' => $this->niumService->customerId($user),
+                        'client' => $scope['scope']['client'] ?? $this->niumService->clientId(),
+                        'customer' => $scope['scope']['customer'] ?? $this->niumService->customerId($user),
                         'currencyCode' => $dimensions['destinationCurrency'],
                     ]),
                     [...$dimensions, 'routingCodeType' => $routingTypes],
@@ -48,8 +49,22 @@ final class NiumBeneficiaryRequirementsService
                     throw new NiumBeneficiarySchemaException('invalid_json_response', 'response');
                 }
 
-                return $this->normalize($response->json(), $dimensions, $routingTypes, json_decode($response->body()));
+                // Schema V2 permits a singleton array at the root. The shared
+                // financial decoder requires an object root; wrap only its
+                // integrity check, then normalize the original typed document.
+                // Keep duplicate-key/JSON/size/depth checks and numeric types.
+                if ($scope !== null) \App\Services\Nium\DynamicConfirmation\ExactProviderJson::decode('{"schema":'.$response->body().'}');
+                $value = $this->normalize($response->json(), $dimensions, $routingTypes, json_decode($response->body()));
+                if ($scope !== null) $value['cache_signature'] = hash_hmac('sha256', json_encode([$key, $value], JSON_THROW_ON_ERROR), (string) config('app.key'));
+                return $value;
             });
+            if ($scope !== null) {
+                $signature = $normalized['cache_signature'] ?? '';
+                unset($normalized['cache_signature']);
+                if (! is_string($signature) || ! hash_equals(hash_hmac('sha256', json_encode([$key, $normalized], JSON_THROW_ON_ERROR), (string) config('app.key')), $signature)) {
+                    throw new RuntimeException('Nium schema cache provenance is invalid.');
+                }
+            }
         } catch (Throwable $exception) {
             Log::warning('Nium beneficiary requirements unavailable.', [
                 'reason' => $exception instanceof NiumBeneficiarySchemaException ? $exception->reason : 'lookup_failure',
@@ -62,6 +77,7 @@ final class NiumBeneficiaryRequirementsService
         return NiumBeneficiaryRequirementsResult::trusted(
             $normalized['dimensions'], $normalized['routing_code_types'], $normalized['fields'],
             $normalized['fetched_at'], $normalized['cache_version'],
+            $scope,
         );
     }
 

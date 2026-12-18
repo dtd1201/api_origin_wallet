@@ -10,6 +10,8 @@ use App\Http\Controllers\Api\User\IdentityVerificationController;
 use App\Http\Controllers\Api\User\KycApplicantCorrectionController;
 use App\Http\Controllers\Api\User\KycSubmissionController;
 use App\Http\Controllers\Api\User\NiumCorporateConstantsController;
+use App\Http\Controllers\Api\User\NiumDynamicPayoutController;
+use App\Http\Controllers\Api\User\NiumDynamicFinancialPreparationController;
 use App\Http\Controllers\Api\User\NiumPurposeCodeController;
 use App\Http\Controllers\Api\User\NiumRfiCaseController;
 use App\Http\Controllers\Api\User\OverviewController;
@@ -21,6 +23,24 @@ use App\Http\Controllers\Api\User\TransferController;
 use Illuminate\Support\Facades\Route;
 
 Route::get('users/{user}/overview', [OverviewController::class, 'show']);
+Route::prefix('users/{user}/nium/dynamic-payouts')->whereNumber('user')->group(function (): void {
+    Route::get('/', [NiumDynamicPayoutController::class, 'index']);
+    Route::get('options', [NiumDynamicPayoutController::class, 'options']);
+    Route::post('quotes', [NiumDynamicPayoutController::class, 'quote']);
+    Route::post('reviews', [NiumDynamicPayoutController::class, 'review']);
+    // Explicit server-issued verified protocol; default adapters and production remain closed.
+    Route::post('quote-only', [\App\Http\Controllers\Api\User\NiumDynamicVerifiedPaymentController::class, 'quoteOnly']);
+    Route::post('financial-v2/verified/quotes', [\App\Http\Controllers\Api\User\NiumDynamicVerifiedPaymentController::class, 'quote']);
+    Route::post('financial-v2/verified/reviews', [\App\Http\Controllers\Api\User\NiumDynamicVerifiedPaymentController::class, 'review']);
+    Route::post('financial-v2/verified/confirm', [\App\Http\Controllers\Api\User\NiumDynamicVerifiedPaymentController::class, 'confirm']);
+    Route::get('financial-v2/verified/confirmation-outcome', [\App\Http\Controllers\Api\User\NiumDynamicVerifiedPaymentController::class, 'outcome']);
+    // V2 candidate preparation only. No endpoint issues executable consent.
+    Route::post('financial-v2/quotes', [NiumDynamicFinancialPreparationController::class, 'quote']);
+    Route::post('financial-v2/reviews', [NiumDynamicFinancialPreparationController::class, 'review']);
+    Route::post('financial-v2/confirm', [NiumDynamicFinancialPreparationController::class, 'confirm']);
+    Route::post('/', [NiumDynamicPayoutController::class, 'submit']);
+    Route::get('{intent}', [NiumDynamicPayoutController::class, 'show'])->whereUuid('intent');
+});
 Route::get('users/{user}/profile', [ProfileController::class, 'show']);
 Route::put('users/{user}/profile', [ProfileController::class, 'update']);
 Route::get('users/{user}/kyc-profile', [KycSubmissionController::class, 'show']);
@@ -73,6 +93,7 @@ Route::middleware('profile.complete')->group(function (): void {
     Route::delete('users/{user}/beneficiaries/{beneficiary}', [BeneficiaryController::class, 'destroy']);
     Route::get('users/{user}/beneficiaries/{beneficiary}', [BeneficiaryController::class, 'show']);
 
+    Route::post('users/{user}/transfers/review', [TransferController::class, 'review']);
     Route::post('users/{user}/transfers', [TransferController::class, 'store']);
     Route::get('users/{user}/transfers', [TransferController::class, 'index']);
     Route::get('users/{user}/transfers/nium-purpose-codes', NiumPurposeCodeController::class);
@@ -81,6 +102,8 @@ Route::middleware('profile.complete')->group(function (): void {
     Route::post('users/{user}/transfers/{transfer}/cancel', [TransferController::class, 'cancel']);
     Route::get('users/{user}/transfers/{transfer}', [TransferController::class, 'show']);
 
+    Route::get('users/{user}/transaction-activity', [\App\Http\Controllers\Api\User\TransactionActivityController::class, 'index']);
+    Route::get('users/{user}/transaction-activity/{activityId}', [\App\Http\Controllers\Api\User\TransactionActivityController::class, 'show']);
     Route::get('users/{user}/transactions', [TransactionController::class, 'index']);
     Route::get('users/{user}/transactions/{transaction}', [TransactionController::class, 'show']);
 });

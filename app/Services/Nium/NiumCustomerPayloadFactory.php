@@ -978,29 +978,22 @@ class NiumCustomerPayloadFactory
         return $email;
     }
 
-    private function corporateApplicant(KycProfile $profile): KycRelatedPerson
+    /** Payloads retain first-match selection; correction admission can require a unique effective tier. */
+    public function corporateApplicant(KycProfile $profile, bool $requireUnambiguous = false): KycRelatedPerson
     {
-        $applicant = $profile->relatedPersons->first(
-            fn (KycRelatedPerson $person) => strtolower((string) $person->relationship_type) === 'applicant'
+        foreach (['applicant', 'beneficial_owner'] as $relationship) {
+            $eligible = fn (KycRelatedPerson $person) => strtolower((string) $person->relationship_type) === $relationship
                 && $person->ownership_percentage !== null
-                && (float) $person->ownership_percentage > 0
-        );
-
-        if ($applicant !== null) {
-            return $applicant;
+                && (float) $person->ownership_percentage > 0;
+            $person = $profile->relatedPersons->first($eligible);
+            if ($person === null) continue;
+            if ($requireUnambiguous && $profile->relatedPersons->filter($eligible)->count() !== 1) {
+                throw new RuntimeException('Corporate Applicant contact correction requires one unambiguous eligible person.');
+            }
+            return $person;
         }
 
-        $ubo = $profile->relatedPersons->first(
-            fn (KycRelatedPerson $person) => strtolower((string) $person->relationship_type) === 'beneficial_owner'
-                && $person->ownership_percentage !== null
-                && (float) $person->ownership_percentage > 0
-        );
-
-        if ($ubo === null) {
-            throw new RuntimeException('A corporate Nium onboarding request requires an approved applicant or beneficial owner.');
-        }
-
-        return $ubo;
+        throw new RuntimeException('A corporate Nium onboarding request requires an approved applicant or beneficial owner.');
     }
 
     private function requireAddressState(object $subject, string $path): void

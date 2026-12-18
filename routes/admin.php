@@ -51,6 +51,8 @@ Route::post('providers/{provider}/users/{user}/sync', [ProviderSyncController::c
     ->name('providers.users.sync');
 
 Route::middleware('permission:transactions.view')->group(function (): void {
+    Route::get('transaction-activity', [\App\Http\Controllers\Api\Admin\TransactionActivityController::class, 'index']);
+    Route::get('transaction-activity/{activityId}', [\App\Http\Controllers\Api\Admin\TransactionActivityController::class, 'show']);
     Route::apiResource('transactions', TransactionController::class)->only(['index', 'show']);
     Route::apiResource('exchange-rates', ManagedExchangeRateController::class)->only(['index', 'show']);
 });
@@ -72,6 +74,12 @@ Route::middleware('permission:beneficiaries.manage')->group(function (): void {
 });
 
 Route::middleware('permission:transfers.view')->group(function (): void {
+    Route::get('transfer-queue/{activityId}', [\App\Http\Controllers\Api\Admin\TransactionActivityController::class, 'show'])->where('activityId', 'dynamic:.*');
+    Route::get('transfer-queue', [\App\Http\Controllers\Api\Admin\TransactionActivityController::class, 'transfers']);
+    Route::get('nium/dynamic-payouts', [\App\Http\Controllers\Api\Admin\NiumDynamicMonitoringController::class, 'index'])
+        ->name('nium.dynamic-payouts.index');
+    Route::get('nium/dynamic-payouts/{intent}', [\App\Http\Controllers\Api\Admin\NiumDynamicMonitoringController::class, 'show'])
+        ->whereUuid('intent')->name('nium.dynamic-payouts.show');
     Route::apiResource('transfers', TransferController::class)->only(['index', 'show']);
     Route::apiResource('fx-orders', FxOrderController::class)->only(['index', 'show'])->parameters(['fx-orders' => 'fxOrder']);
 });
@@ -139,6 +147,9 @@ Route::post('users/{user}/kyc-profile/approve', [UserKycSubmissionController::cl
 Route::post('users/{user}/kyc-profile/submit-kyc', [UserKycSubmissionController::class, 'submitKyc'])
     ->middleware('permission:kyc.approve')
     ->name('users.kyc-profile.submit-kyc');
+Route::post('users/{user}/kyc-profile/submit-manual-kyc', [UserKycSubmissionController::class, 'submitManualKyc'])
+    ->middleware('permission:kyc.approve')
+    ->name('users.kyc-profile.submit-manual-kyc');
 Route::post('users/{user}/kyc-profile/manual-kyc-resubmission-authorizations', [UserKycSubmissionController::class, 'authorizeManualKycResubmission'])
     ->middleware('permission:kyc.approve')
     ->name('users.kyc-profile.manual-kyc-resubmission-authorizations.store');

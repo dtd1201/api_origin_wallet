@@ -31,7 +31,16 @@ final class SubmitNiumHkEntityKycJob implements ShouldBeUnique, ShouldQueue
         $event = WebhookEvent::query()->findOrFail($this->webhookEventId);
         if ($event->event_type === 'CUSTOMER_STATUS_WEBHOOK') {
             $service->submitAwaitingKyc($event);
+            app(\App\Services\Nium\NiumHkApprovedKycWorkflow::class)->continueAfterWebhook($event);
             return;
+        }
+        if (data_get($event->payload, 'entityType') === 'applicant') {
+            $account = \App\Models\UserProviderAccount::query()->where('provider_id', $event->provider_id)
+                ->where('external_customer_id', data_get($event->payload, 'customerHashId', $event->external_resource_id))->first();
+            if ($account !== null && app(\App\Services\Nium\NiumHkApprovedKycMethod::class)->usesManualWorkflow((int) $account->user_id, (int) $account->provider_id)) {
+                app(\App\Services\Nium\NiumHkApprovedKycWorkflow::class)->continueAfterWebhook($event);
+                return;
+            }
         }
         $service->submit($event);
     }

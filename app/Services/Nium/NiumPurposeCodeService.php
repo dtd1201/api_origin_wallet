@@ -13,7 +13,9 @@ final class NiumPurposeCodeService
     public function supported(User $user): array
     {
         return Cache::remember(
-            'nium:purpose-codes',
+            'nium:purpose-codes:v2:'.hash('sha256', json_encode([
+                config('services.nium.base_url'), $this->nium->clientId(), config('services.nium.purpose_codes_endpoint'),
+            ], JSON_THROW_ON_ERROR)),
             (int) config('services.nium.purpose_codes_cache_seconds', 3600),
             function () use ($user): array {
                 $response = $this->nium->get(

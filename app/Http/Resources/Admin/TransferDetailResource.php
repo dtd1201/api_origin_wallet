@@ -2,6 +2,8 @@
 
 namespace App\Http\Resources\Admin;
 
+use App\Services\Wallet\PaymentDetailsProjection;
+use App\Services\Wallet\PaymentDetailsDisplaySources;
 use Illuminate\Http\Request;
 
 class TransferDetailResource extends TransferListResource
@@ -10,6 +12,8 @@ class TransferDetailResource extends TransferListResource
     {
         return [
             ...parent::toArray($request),
+            'payment_details' => (new PaymentDetailsProjection())->transfer($this->resource, null,
+                PaymentDetailsDisplaySources::transfer($this->resource)),
             'beneficiary' => $this->whenLoaded('beneficiary', fn () => $this->beneficiary ? [
                 'id' => $this->beneficiary->id,
                 'full_name' => $this->beneficiary->full_name,

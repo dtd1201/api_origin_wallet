@@ -14,6 +14,7 @@ final class NiumTransferPolicy
     public function __construct(
         private readonly NiumRegionResolver $regionResolver,
         private readonly NiumBeneficiaryPayoutMethodResolver $payoutMethodResolver,
+        private readonly NiumSgdLocalPayoutGate $sgdLocalGate,
     ) {}
 
     public const SOURCE_CURRENCY = 'USD';
@@ -54,7 +55,7 @@ final class NiumTransferPolicy
             throw new RuntimeException('Unsupported Nium purpose_code.');
         }
 
-        return [
+        $normalized = [
             ...$validated,
             'reference_text' => trim((string) ($validated['reference_text'] ?? '')),
             'source_bank_account_id' => null,
@@ -73,9 +74,25 @@ final class NiumTransferPolicy
             'purpose_code' => $purpose,
             'raw_data' => $this->safeClientMetadata((array) ($validated['raw_data'] ?? [])),
         ];
+        if (strtoupper($beneficiary->destinationCountry()) !== strtoupper((string) $beneficiary->country_code)) {
+            $normalized['raw_data'][NiumStandardUsdSwiftAdmission::KEY] = app(NiumStandardUsdSwiftAdmission::class)
+                ->seal($beneficiary, [...$normalized, 'user_id' => $user->id, 'provider_id' => $provider->id,
+                    'beneficiary_id' => $beneficiary->id]);
+        }
+        return $normalized;
     }
 
     public function assertTransfer(Transfer $transfer, array $authoritativePurposeCodes): void
+    {
+        $this->assertTransferPolicy($transfer, $authoritativePurposeCodes, true);
+    }
+
+    public function assertBeforeFxLock(Transfer $transfer, array $authoritativePurposeCodes): void
+    {
+        $this->assertTransferPolicy($transfer, $authoritativePurposeCodes, false);
+    }
+
+    private function assertTransferPolicy(Transfer $transfer, array $authoritativePurposeCodes, bool $requireFxLock): void
     {
         $provider = $transfer->provider;
         $user = $transfer->user;
@@ -98,6 +115,7 @@ final class NiumTransferPolicy
             $provider,
             $beneficiary,
             $targetCurrency,
+            sealedStandard: true,
         );
 
         if ($transfer->source_bank_account_id !== null) {
@@ -108,6 +126,9 @@ final class NiumTransferPolicy
 
         if ($transfer->transfer_type !== 'payout'
             || $sourceCurrency !== self::SOURCE_CURRENCY
+            || ! is_numeric($transfer->source_amount)
+            || ! is_finite((float) $transfer->source_amount)
+            || (float) $transfer->source_amount <= 0
             || $transfer->target_amount !== null
             || (float) $transfer->fee_amount !== 0.0
             || strtoupper((string) $transfer->fee_currency) !== self::SOURCE_CURRENCY
@@ -131,14 +152,21 @@ final class NiumTransferPolicy
                 );
             }
 
+            if (strtoupper($beneficiary->destinationCountry()) !== strtoupper((string) $beneficiary->country_code)) {
+                app(NiumStandardUsdSwiftAdmission::class)->assertTransfer($transfer);
+            }
             return;
+        }
+
+        if ($requireFxLock && $targetCurrency === 'SGD') {
+            app(NiumTransferReviewService::class)->assertAccepted($transfer);
         }
 
         if (! (bool) config('services.nium.payout_fx_enabled', false)) {
             throw new RuntimeException('Nium payout FX is not enabled.');
         }
 
-        if ($transfer->fx_quote_id === null || ! is_numeric($transfer->fx_rate)) {
+        if ($requireFxLock && ($transfer->fx_quote_id === null || ! is_numeric($transfer->fx_rate))) {
             throw new RuntimeException(
                 'Nium cross-currency payout requires an authoritative payout FX lock.'
             );
@@ -155,27 +183,31 @@ final class NiumTransferPolicy
         $targetCurrency = strtoupper((string) $transfer->target_currency);
         $crossCurrency = $sourceCurrency !== $targetCurrency;
 
+        $local = $targetCurrency === 'SGD';
         $payout = [
             'sourceAmount' => (float) $transfer->source_amount,
             'sourceCurrency' => self::SOURCE_CURRENCY,
             'destinationCurrency' => $targetCurrency,
-            'payoutMethod' => self::PAYOUT_METHOD,
+            'payoutMethod' => $local ? 'LOCAL' : self::PAYOUT_METHOD,
             'tradeOrderID' => $transfer->reference_text,
-            'swiftFeeType' => self::SWIFT_FEE_TYPE,
+            ...($local ? [] : ['swiftFeeType' => self::SWIFT_FEE_TYPE]),
         ];
 
-        if ($crossCurrency) {
+        if ($crossCurrency && $local) {
+            // assertTransfer above validates the exact accepted, unexpired payout quote.
+            $payout['quoteId'] = $transfer->fxQuote->quote_ref;
+        } elseif ($crossCurrency) {
             $quote = $transfer->fxQuote;
 
             if ($quote === null
                 || ($quote->raw_data['provider_fx_type'] ?? null) !== 'payout_fx_lock'
-                || ! is_numeric($quote->quote_ref)) {
+                || ! NiumPayoutAuditId::isValid($quote->quote_ref)) {
                 throw new RuntimeException(
                     'Nium cross-currency payout requires an authoritative payout FX audit ID.'
                 );
             }
 
-            $payout['auditId'] = (int) $quote->quote_ref;
+            $payout['auditId'] = NiumPayoutAuditId::fromQuote($quote);
         }
 
         return [
@@ -202,6 +234,7 @@ final class NiumTransferPolicy
         IntegrationProvider $provider,
         Beneficiary $beneficiary,
         string $targetCurrency,
+        bool $sealedStandard = false,
     ): void {
         $user->loadMissing('kycProfile');
         $profile = $user->kycProfile;
@@ -226,7 +259,24 @@ final class NiumTransferPolicy
             throw new RuntimeException('Nium beneficiary must be active.');
         }
 
+        // Country mapping alone grants no new standard payout entitlement.
+        if (strtoupper($beneficiary->destinationCountry()) !== strtoupper((string) $beneficiary->country_code)) {
+            if ($targetCurrency !== 'USD') {
+                throw new RuntimeException('Cross-border receiving accounts require separately verified payout authorization.');
+            }
+            // Store prepares evidence outside locks. Existing transfers use the
+            // encrypted instruction's retained snapshot in assertTransfer below,
+            // never the mutable shared cache or a provider GET.
+            if (! $sealedStandard) app(NiumStandardUsdSwiftAdmission::class)->prepare($beneficiary);
+        }
+
         $payoutMethod = $this->payoutMethodResolver->resolve($beneficiary);
+
+        if (strtoupper((string) $beneficiary->country_code) === 'SG') {
+            $this->sgdLocalGate->assertCandidate($user, $provider, $beneficiary, $targetCurrency);
+
+            return;
+        }
 
         if (strtoupper((string) $beneficiary->country_code) !== 'HK'
             || strtoupper((string) $beneficiary->currency) !== $targetCurrency

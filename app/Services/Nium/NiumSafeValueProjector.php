@@ -114,6 +114,7 @@ final class NiumSafeValueProjector
         'kyc_required',
         'kyc_not_required',
         'initiated',
+        'retry',
         'pending',
         'submitted',
         'under_review',
@@ -1061,6 +1062,9 @@ final class NiumSafeValueProjector
                 'provider_reference_id' => $this->safeIdentifier($state['provider_reference_id'] ?? $state['referenceId'] ?? null),
                 'source' => $this->safeString($state['source'] ?? null, 96),
                 'updated_at' => $this->timestamp($state['updated_at'] ?? $state['updatedAt'] ?? null),
+                'local_observation_revision' => is_string($state['local_observation_revision'] ?? null)
+                    && preg_match('/^[a-f0-9]{32}$/', $state['local_observation_revision']) === 1
+                        ? $state['local_observation_revision'] : null,
             ], static fn ($value): bool => $value !== null);
 
             if ($safeState !== []) {

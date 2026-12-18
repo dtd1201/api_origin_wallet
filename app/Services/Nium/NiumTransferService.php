@@ -2,18 +2,21 @@
 
 namespace App\Services\Nium;
 
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Models\FxQuote;
 use App\Models\IntegrationProvider;
 use App\Models\Transfer;
 use App\Models\UserProviderAccount;
 use App\Services\Integrations\Contracts\PreparedTransferStatusProvider;
 use App\Services\Transfers\TransferEligibilityService;
+use App\Services\Wallet\LedgerService;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
+use Throwable;
 
 class NiumTransferService implements PreparedTransferStatusProvider
 {
@@ -27,49 +30,14 @@ class NiumTransferService implements PreparedTransferStatusProvider
 
     public function submitTransfer(IntegrationProvider $provider, Transfer $transfer): Transfer
     {
-        $authoritativePurposeCodes = $this->purposeCodes->supported($transfer->user()->firstOrFail());
-
-        // Provider I/O must remain outside the transfer row-lock transaction.
-        $preparedFxQuote = $this->preparePayoutFxLockIfRequired($provider, $transfer);
-
-        [$transfer, $payload, $providerIdentifiers] = DB::transaction(function () use (
-            $provider,
-            $transfer,
-            $authoritativePurposeCodes,
-            $preparedFxQuote,
-        ): array {
-            $locked = Transfer::query()->lockForUpdate()->findOrFail($transfer->id);
-
-            if (! in_array($locked->status, ['draft', 'approval_required', 'approved'], true)) {
-                throw new RuntimeException('Transfer has already entered provider submission and cannot be submitted again.');
-            }
-
-            $locked->load(['provider', 'user.kycProfile', 'beneficiary', 'sourceBankAccount', 'fxQuote']);
-            if ($locked->provider_id !== $provider->id) {
-                throw new RuntimeException('Transfer provider does not match the Nium submission provider.');
-            }
-            $this->eligibilityService->ensureTransferCanBeSubmitted($locked);
-
-            if ($preparedFxQuote !== null) {
-                $this->attachPreparedPayoutFxLock($locked, $preparedFxQuote);
-            }
-
-            $this->ensureAuthoritativeQuote($locked);
-            $this->policy->assertTransfer($locked, $authoritativePurposeCodes);
-            $payload = $this->buildTransferPayload($locked, $authoritativePurposeCodes);
-            $providerIdentifiers = $this->providerAccountIdentifiers($locked);
-
-            $locked->update([
-                'provider_operation_key' => $locked->provider_operation_key ?: 'nium-'.Str::uuid()->toString(),
-                'status' => 'submitting',
-            ]);
-
-            return [
-                $locked->fresh(['provider', 'user', 'beneficiary', 'sourceBankAccount', 'fxQuote']),
-                $payload,
-                $providerIdentifiers,
-            ];
-        });
+        OwnerFirst::outside();
+        try {
+            [$transfer, $payload, $providerIdentifiers] = $this->prepareSubmission($provider, $transfer);
+        } catch (Throwable $exception) {
+            // No remittance claim from this invocation was committed and no POST
+            // was reached. Cleanup still must fence a different request's claim.
+            throw new NiumSubmissionPreflightException($exception);
+        }
 
         try {
             $response = $this->niumService->post(
@@ -86,9 +54,60 @@ class NiumTransferService implements PreparedTransferStatusProvider
                 relatedTransferId: $transfer->id,
                 operation: 'transfer_money',
                 externalReference: $transfer->provider_operation_key,
+                beforeDispatch: (NiumTransferReviewService::applies($transfer)
+                    || strtoupper($transfer->beneficiary->destinationCountry()) !== strtoupper((string) $transfer->beneficiary->country_code)) ? function ($outgoing) use ($transfer, $payload, $providerIdentifiers): void {
+                    try {
+                        $current = $transfer->fresh(['provider', 'user', 'beneficiary', 'fxQuote']);
+                        if (NiumTransferReviewService::applies($transfer)) {
+                            app(NiumTransferReviewService::class)->assertAccepted($current);
+                        } else {
+                            // Use the transfer's revalidated seal, never a shared-cache reread.
+                            $scope = app(NiumStandardUsdSwiftAdmission::class)->assertTransfer($current)['scope'];
+                            // Membership was obtained before the claim. Recheck the current
+                            // policy and body without provider I/O in this final callback.
+                            $currentPayload = $this->policy->providerPayload($current, [['code' => $payload['purposeCode']]]);
+                            if ($current->provider_operation_key !== $transfer->provider_operation_key
+                                || $scope['customer'] !== $providerIdentifiers['customer']
+                                || $scope['wallet'] !== $providerIdentifiers['wallet']
+                                || $currentPayload !== $payload
+                                || $current->status !== 'submitting' || $outgoing->method() !== 'POST'
+                                || $outgoing->url() !== rtrim((string) config('services.nium.base_url'), '/').$this->niumService->path(
+                                    (string) config('services.nium.transfer_endpoint'), ['client' => $this->niumService->clientId(),
+                                        'customer' => $providerIdentifiers['customer'], 'wallet' => $providerIdentifiers['wallet']])
+                                || $outgoing->body() !== json_encode($payload)) {
+                                throw new RuntimeException('Standard payout request changed before dispatch.');
+                            }
+                        }
+                    } catch (RuntimeException $exception) {
+                        throw new NiumPayoutPreDispatchException($exception->getMessage(), previous: $exception);
+                    }
+                } : null,
             );
+        } catch (NiumRemittanceDispatchHeldException $exception) {
+            $exception->noWireOperationKey = $transfer->provider_operation_key;
+            // This transport rejection guarantees no remittance POST was sent.
+            // Preserve the operation key, approval, FX and provider event evidence.
+            $this->persistSubmissionOutcome($transfer, fn (Transfer $transfer): array => [
+                'status' => 'failed',
+                'failure_code' => 'remittance_dispatch_held',
+                'failure_reason' => $exception->getMessage(),
+                'completed_at' => now(),
+            ]);
+
+            throw $exception;
+        } catch (NiumPayoutPreDispatchException $exception) {
+            $exception->noWireOperationKey = $transfer->provider_operation_key;
+            $this->persistSubmissionOutcome($transfer, fn (Transfer $transfer): array => [
+                'status' => 'failed', 'failure_code' => 'payout_terms_expired_or_changed',
+                'failure_reason' => NiumTransferReviewService::applies($transfer)
+                    ? 'No payout was sent. Obtain a new quote and customer authorization.'
+                    : 'No payout was sent. Payment authorization expired or changed; review a new payment request.',
+                'completed_at' => now(),
+            ]);
+
+            throw $exception;
         } catch (ConnectionException|NiumEvidencePersistenceException) {
-            $transfer->update([
+            $this->persistSubmissionOutcome($transfer, fn (Transfer $transfer): array => [
                 'status' => 'submission_unknown',
                 'failure_code' => 'provider_submission_unknown',
                 'failure_reason' => 'Provider submission outcome is unknown; do not retry the POST.',
@@ -107,7 +126,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
             ?? null;
 
         if (in_array($response->status(), [408, 429], true) || $response->serverError()) {
-            $transfer->update([
+            $this->persistSubmissionOutcome($transfer, fn (Transfer $transfer): array => [
                 'external_transfer_id' => filled($systemReferenceNumber)
                     ? $systemReferenceNumber
                     : $transfer->external_transfer_id,
@@ -124,7 +143,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
         }
 
         if (! $response->successful()) {
-            $transfer->update([
+            $this->persistSubmissionOutcome($transfer, fn (Transfer $transfer): array => [
                 'status' => 'failed',
                 'failure_code' => (string) ($responseData['code'] ?? 'provider_error'),
                 'failure_reason' => $responseData['message'] ?? 'Nium transfer submission failed.',
@@ -135,7 +154,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
         }
 
         if (! filled($systemReferenceNumber)) {
-            $transfer->update([
+            $this->persistSubmissionOutcome($transfer, fn (Transfer $transfer): array => [
                 'external_payment_id' => filled($paymentId)
                     ? $paymentId
                     : $transfer->external_payment_id,
@@ -148,8 +167,14 @@ class NiumTransferService implements PreparedTransferStatusProvider
             return $transfer->fresh(['beneficiary', 'sourceBankAccount', 'transactions']);
         }
 
-        return DB::transaction(function () use ($transfer, $responseData, $systemReferenceNumber, $paymentId): Transfer {
+        $feeObservation = NiumStandardFeeEvidence::observe(NiumStandardFeeEvidence::exact($response->body()), 'remittance_response');
+        return OwnerFirst::transfer($transfer, function () use ($transfer, $responseData, $systemReferenceNumber, $paymentId, $feeObservation): Transfer {
             $locked = Transfer::query()->lockForUpdate()->findOrFail($transfer->id);
+
+            $this->assertSubmissionKey($locked, $transfer);
+            if (! in_array($locked->status, ['submitting', 'submission_unknown'], true)) {
+                return $locked->fresh(['beneficiary', 'sourceBankAccount', 'transactions']);
+            }
 
             if (
                 filled($locked->external_transfer_id)
@@ -158,7 +183,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
                 return $locked->fresh(['beneficiary', 'sourceBankAccount', 'transactions']);
             }
 
-            $locked->update([
+            if (! $locked->update([
                 'external_transfer_id' => $systemReferenceNumber,
                 'external_payment_id' => filled($paymentId)
                     ? $paymentId
@@ -166,18 +191,105 @@ class NiumTransferService implements PreparedTransferStatusProvider
                 'status' => 'pending',
                 'submitted_at' => now(),
                 'provider_status_at' => now(),
-                'raw_data' => $this->safeOperationalData($locked, $responseData),
-            ]);
+                'raw_data' => NiumStandardFeeEvidence::merge($this->safeOperationalData($locked, $responseData),
+                    $feeObservation, NiumStandardFeeEvidence::context($locked)),
+            ])) throw new RuntimeException('Submission result was not persisted.');
 
             return $locked->fresh(['beneficiary', 'sourceBankAccount', 'transactions']);
         });
     }
 
+    private function assertSubmissionKey(Transfer $locked, Transfer $claim): void
+    {
+        if (! is_string($claim->provider_operation_key) || $claim->provider_operation_key === ''
+            || $locked->provider_operation_key !== $claim->provider_operation_key) {
+            throw new \App\Services\Wallet\Concurrency\OwnerBindingChanged('Submission result does not own the committed claim.');
+        }
+    }
+
+    private function persistSubmissionOutcome(Transfer $claim, \Closure $fields): Transfer
+    {
+        return OwnerFirst::transfer($claim, function () use ($claim, $fields): Transfer {
+            $locked = Transfer::query()->lockForUpdate()->findOrFail($claim->id);
+            $this->assertSubmissionKey($locked, $claim);
+            if (in_array($locked->status, ['submitting', 'submission_unknown'], true)
+                && ! $locked->update($fields($locked))) {
+                throw new RuntimeException('Submission outcome was not persisted.');
+            }
+
+            return $locked;
+        });
+    }
+
+    /** Provider reads remain outside the locked claim transaction. */
+    private function prepareSubmission(IntegrationProvider $provider, Transfer $transfer): array
+    {
+        OwnerFirst::outside();
+        $authoritativePurposeCodes = $this->purposeCodes->supported($transfer->user()->firstOrFail());
+
+        // Provider I/O must remain outside the transfer row-lock transaction.
+        $preparedFxQuote = $this->preparePayoutFxLockIfRequired($provider, $transfer, $authoritativePurposeCodes);
+
+        return OwnerFirst::transfer($transfer, function () use (
+            $provider,
+            $transfer,
+            $authoritativePurposeCodes,
+            $preparedFxQuote,
+        ): array {
+            $locked = Transfer::query()->lockForUpdate()->findOrFail($transfer->id);
+
+            if (! in_array($locked->status, ['draft', 'approval_required', 'approved'], true)) {
+                throw new RuntimeException('Transfer has already entered provider submission and cannot be submitted again.');
+            }
+
+            $locked->load(['provider', 'user.kycProfile', 'beneficiary', 'sourceBankAccount', 'fxQuote']);
+            if ($locked->provider_id !== $provider->id) {
+                throw new RuntimeException('Transfer provider does not match the Nium submission provider.');
+            }
+            if (NiumTransferReviewService::applies($locked)
+                && (filled($locked->provider_operation_key) || filled($locked->external_transfer_id) || filled($locked->external_payment_id))) {
+                throw new RuntimeException('This SGD payout has already entered dispatch. Reconcile its saved outcome; do not submit again.');
+            }
+            $this->eligibilityService->ensureTransferCanBeSubmitted($locked);
+
+            $providerIdentifiers = $this->providerAccountIdentifiers($locked);
+            IntegrationProvider::query()->whereKey($locked->provider_id)->lock('for key share')->firstOrFail();
+            \App\Models\Balance::query()->where('user_id', $locked->user_id)->where('provider_id', $locked->provider_id)
+                ->where('external_account_id', $providerIdentifiers['wallet'])->where('currency', strtoupper($locked->source_currency))
+                ->lockForUpdate()->firstOrFail();
+            if ($preparedFxQuote !== null) {
+                $this->attachPreparedPayoutFxLock($locked, $preparedFxQuote);
+            }
+
+            $this->ensureAuthoritativeQuote($locked);
+            $this->policy->assertTransfer($locked, $authoritativePurposeCodes);
+            if (NiumTransferReviewService::applies($locked)) {
+                app(NiumTransferReviewService::class)->assertReserved($locked);
+            }
+            app(LedgerService::class)->assertTransferReserved($locked, $providerIdentifiers['wallet']);
+            $payload = $this->buildTransferPayload($locked, $authoritativePurposeCodes);
+
+            if (! $locked->update([
+                'provider_operation_key' => $locked->provider_operation_key ?: 'nium-'.Str::uuid()->toString(),
+                'status' => 'submitting',
+            ])) {
+                throw new RuntimeException('Nium submission claim was not persisted; no payout was sent.');
+            }
+
+            return [
+                $locked->fresh(['provider', 'user', 'beneficiary', 'sourceBankAccount', 'fxQuote']),
+                $payload,
+                $providerIdentifiers,
+            ];
+        });
+    }
+
     public function syncTransferStatus(IntegrationProvider $provider, Transfer $transfer): Transfer
     {
+        OwnerFirst::outside();
         $prepared = $this->prepareTransferStatusSync($provider, $transfer);
 
-        return DB::transaction(function () use ($provider, $transfer, $prepared): Transfer {
+        return OwnerFirst::transfer($transfer, function () use ($provider, $transfer, $prepared): Transfer {
             $locked = Transfer::query()
                 ->whereKey($transfer->id)
                 ->lockForUpdate()
@@ -189,6 +301,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
 
     public function prepareTransferStatusSync(IntegrationProvider $provider, Transfer $transfer): array
     {
+        OwnerFirst::outside();
         $transfer->loadMissing(['provider', 'user', 'beneficiary', 'sourceBankAccount']);
 
         if (! filled($transfer->external_transfer_id)) {
@@ -219,6 +332,8 @@ class NiumTransferService implements PreparedTransferStatusProvider
         return [
             'response_data' => $responseData,
             'status_payload' => $statusPayload,
+            'fee_observation' => NiumStandardFeeEvidence::observe($this->latestStatusPayload(
+                NiumStandardFeeEvidence::exact($response->body())), 'status_sync'),
             'status' => $this->normalizeTransferStatus(
                 $statusPayload['status'] ?? $statusPayload['subStatus'] ?? null
             ),
@@ -231,6 +346,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
         Transfer $transfer,
         array $prepared,
     ): Transfer {
+        OwnerFirst::current([$transfer->user_id]);
         $responseData = (array) ($prepared['response_data'] ?? []);
         $statusPayload = (array) ($prepared['status_payload'] ?? []);
         $status = (string) ($prepared['status'] ?? 'pending');
@@ -279,7 +395,8 @@ class NiumTransferService implements PreparedTransferStatusProvider
                     ?? now())
                 : $transfer->completed_at,
             'provider_status_at' => $statusAt ?? $transfer->provider_status_at,
-            'raw_data' => $this->safeOperationalData($transfer, $statusPayload),
+            'raw_data' => NiumStandardFeeEvidence::merge($this->safeOperationalData($transfer, $statusPayload),
+                $prepared['fee_observation'] ?? null, NiumStandardFeeEvidence::context($transfer)),
         ]);
 
         return $transfer->fresh(['beneficiary', 'sourceBankAccount', 'transactions']);
@@ -288,6 +405,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
     private function preparePayoutFxLockIfRequired(
         IntegrationProvider $provider,
         Transfer $transfer,
+        array $authoritativePurposeCodes,
     ): ?FxQuote {
         $candidate = Transfer::query()
             ->with([
@@ -314,11 +432,20 @@ class NiumTransferService implements PreparedTransferStatusProvider
         // This performs local submission/approval/balance validation only.
         // No Nium HTTP is performed here.
         $this->eligibilityService->ensureTransferCanBeSubmitted($candidate);
+        $this->policy->assertBeforeFxLock($candidate, $authoritativePurposeCodes);
 
         $sourceCurrency = strtoupper(trim((string) $candidate->source_currency));
         $targetCurrency = strtoupper(trim((string) $candidate->target_currency));
 
         if ($sourceCurrency === $targetCurrency) {
+            return null;
+        }
+
+        if ($targetCurrency === 'SGD') {
+            // Customer accepted this payout quote. Admin dispatch may validate it,
+            // but must never silently acquire replacement terms.
+            app(NiumTransferReviewService::class)->assertAccepted($candidate);
+
             return null;
         }
 
@@ -350,7 +477,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
             $candidate->user,
             $sourceCurrency,
             $targetCurrency,
-            (float) $candidate->source_amount,
+            (string) $candidate->source_amount,
         );
     }
 
@@ -364,24 +491,27 @@ class NiumTransferService implements PreparedTransferStatusProvider
             );
         }
 
-        if ($quote->expires_at === null || $quote->expires_at->isPast()) {
+        if ($quote->expires_at === null || $quote->expires_at->lessThanOrEqualTo(now())) {
             throw new RuntimeException(
                 'Prepared Nium payout FX lock has expired.'
             );
         }
 
         if (($quote->raw_data['provider_fx_type'] ?? null) !== 'payout_fx_lock'
-            || ! is_numeric($quote->quote_ref)
+            || ! NiumPayoutAuditId::isValid($quote->quote_ref)
             || ! is_numeric($quote->net_rate)
+            || (float) $quote->net_rate <= 0
             || $quote->user_id !== $transfer->user_id
             || $quote->provider_id !== $transfer->provider_id
             || strtoupper((string) $quote->source_currency) !== strtoupper((string) $transfer->source_currency)
             || strtoupper((string) $quote->target_currency) !== strtoupper((string) $transfer->target_currency)
-            || number_format((float) $quote->source_amount, 8, '.', '') !== number_format((float) $transfer->source_amount, 8, '.', '')) {
+            || NiumPayoutFxLockContract::decimal($quote->source_amount) !== NiumPayoutFxLockContract::decimal($transfer->source_amount)) {
             throw new RuntimeException(
                 'Prepared Nium payout FX lock does not match the authoritative transfer.'
             );
         }
+
+        NiumPayoutAuditId::fromQuote($quote);
 
         $transfer->update([
             'fx_quote_id' => $quote->id,
@@ -406,6 +536,8 @@ class NiumTransferService implements PreparedTransferStatusProvider
         $providerAccount = UserProviderAccount::query()
             ->where('user_id', $transfer->user_id)
             ->where('provider_id', $transfer->provider_id)
+            ->when(strtoupper($transfer->beneficiary->destinationCountry()) !== strtoupper((string) $transfer->beneficiary->country_code),
+                fn ($query) => $query->latest('id'))
             ->lockForUpdate()
             ->first();
 
@@ -506,6 +638,12 @@ class NiumTransferService implements PreparedTransferStatusProvider
     {
         $quote = $transfer->fxQuote;
 
+        if (NiumTransferReviewService::applies($transfer)) {
+            app(NiumTransferReviewService::class)->assertAccepted($transfer);
+
+            return;
+        }
+
         if ($quote === null) {
             return;
         }
@@ -514,19 +652,28 @@ class NiumTransferService implements PreparedTransferStatusProvider
             throw new RuntimeException('Nium exchange-rate lock is not applicable to a same-currency transfer.');
         }
 
-        if ($quote->expires_at === null || $quote->expires_at->isPast()) {
+        if ($quote->expires_at === null || $quote->expires_at->lessThanOrEqualTo(now())) {
             throw new RuntimeException('Nium exchange-rate lock has expired.');
         }
 
         if (($quote->raw_data['provider_fx_type'] ?? null) !== 'payout_fx_lock'
-            || ! is_numeric($quote->quote_ref)
+            || ! NiumPayoutAuditId::isValid($quote->quote_ref)
+            || ! is_numeric($quote->net_rate)
+            || (float) $quote->net_rate <= 0
             || $quote->user_id !== $transfer->user_id
             || $quote->provider_id !== $transfer->provider_id
             || strtoupper($quote->source_currency) !== strtoupper($transfer->source_currency)
             || strtoupper($quote->target_currency) !== strtoupper($transfer->target_currency)
-            || number_format((float) $quote->source_amount, 8, '.', '') !== number_format((float) $transfer->source_amount, 8, '.', '')
-            || number_format((float) $quote->net_rate, 10, '.', '') !== number_format((float) $transfer->fx_rate, 10, '.', '')) {
+            || NiumPayoutFxLockContract::decimal($quote->source_amount) !== NiumPayoutFxLockContract::decimal($transfer->source_amount)
+            || NiumPayoutFxLockContract::decimal($quote->net_rate) !== NiumPayoutFxLockContract::decimal($transfer->fx_rate)) {
             throw new RuntimeException('Nium payout FX lock ownership, corridor, amount, or rate does not match the transfer.');
         }
+
+        NiumPayoutAuditId::fromQuote($quote);
+        NiumPayoutFxLockContract::assertMatchesTransfer(
+            $quote,
+            $transfer,
+            $this->payoutFxLockService->context($transfer->provider, $transfer->user),
+        );
     }
 }

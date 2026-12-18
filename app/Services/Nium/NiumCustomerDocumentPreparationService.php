@@ -4,6 +4,8 @@ namespace App\Services\Nium;
 
 use App\Exceptions\NiumFileUploadOutcomeUnknownException;
 use App\Models\KycDocument;
+use App\Models\ApiRequestLog;
+use App\Models\UserProviderAccount;
 use App\Models\User;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\LockProvider;
@@ -23,8 +25,9 @@ class NiumCustomerDocumentPreparationService
     /**
      * @return array{ready: bool, pending_document_count: int}
      */
-    public function prepare(User $user): array
+    public function prepare(User $user, ?array $operation = null): array
     {
+        if ($operation === null) throw new RuntimeException('Standard document preparation requires an approval operation context.');
         $user->loadMissing(['kycProfile.documents', 'kycProfile.relatedPersons.documents']);
         $profile = $user->kycProfile;
 
@@ -34,13 +37,16 @@ class NiumCustomerDocumentPreparationService
 
         $pendingDocumentCount = 0;
         $firstFailure = null;
+        $manualIntent = app(NiumHkApprovedKycMethod::class)->usesManualWorkflow((int) $user->id);
 
         foreach (
             $this->documentResolver->forProfile($profile)
                 ->sortBy(fn (KycDocument $document): int => (int) $document->getKey()) as $document
         ) {
             try {
-                if ($this->prepareDocument($document, $user) === 'PROCESSING') {
+                $state = $manualIntent ? $this->prepareManualCorrectionDocument($document, $user, $operation)
+                    : $this->prepareDocument($document, $user, $operation);
+                if ($state === 'PROCESSING') {
                     $pendingDocumentCount++;
                 }
             } catch (Throwable $exception) {
@@ -58,8 +64,9 @@ class NiumCustomerDocumentPreparationService
         ];
     }
 
-    public function prepareManualCorrectionDocument(KycDocument $document, User $user): string
+    public function prepareManualCorrectionDocument(KycDocument $document, User $user, ?array $operation = null): string
     {
+        if ($operation !== null) return $this->prepareDocument($document, $user, $operation, true);
         $lock = $this->documentLock($document);
         try {
             $acquired = $lock->get();
@@ -113,13 +120,104 @@ class NiumCustomerDocumentPreparationService
         }
     }
 
+    /** Reuse an owned, already uploaded file. This method never uploads or polls. */
+    public function assertReusableAvailableDocument(
+        KycDocument $document,
+        UserProviderAccount $account,
+        string $documentType,
+    ): string {
+        $document->loadMissing(['kycProfile', 'relatedPerson']);
+        $fileId = $this->metadataString($document, 'nium_file_id');
+        $localTypes = $documentType === 'passport' ? ['passport', 'passport_front'] : ['proof_of_address'];
+        if (! in_array($documentType, ['passport', 'proof_of_address'], true)
+            || (int) $document->kycProfile?->user_id !== (int) $account->user_id
+            || $document->relatedPerson === null
+            || (int) $document->relatedPerson->kyc_profile_id !== (int) $document->kyc_profile_id
+            || ! in_array(strtolower((string) $document->status), ['approved', 'verified'], true)
+            || ! in_array(strtolower((string) $document->type), $localTypes, true)
+            || $fileId === null || ! Str::isUuid($fileId) || $this->normalizedState($document) !== 'AVAILABLE'
+            || KycDocument::query()->where('metadata->nium_file_id', $fileId)->whereKeyNot($document->id)->exists()) {
+            throw new RuntimeException('Manual KYC requires an owned approved document with an unambiguous AVAILABLE Nium File ID.');
+        }
+
+        $client = trim((string) config('services.nium.client_id'));
+        // NiumFileService redacts the client segment in both the log and raw
+        // exchange envelope. Match that retained contract, not an invented URL.
+        $createPath = str_replace('{clientHashId}', '[REDACTED]', (string) config('services.nium.file_create_endpoint'));
+        $detailsPath = str_replace(['{clientHashId}', '{fileId}'], ['[REDACTED]', $fileId],
+            (string) config('services.nium.file_details_endpoint'));
+        if ($client === '' || $createPath === '' || $detailsPath === ''
+            || str_contains($createPath, '{') || str_contains($detailsPath, '{')) {
+            throw new RuntimeException('Manual KYC file evidence requires the configured Nium client and file contract.');
+        }
+        $logs = ApiRequestLog::query()->with('niumExchangeEvidence')
+            ->where('provider_id', $account->provider_id)->where('user_id', $account->user_id)
+            ->where('request_body->kyc_document_id', $document->id)->orderByDesc('id')->get();
+        $upload = $logs->first(fn (ApiRequestLog $log): bool => $log->request_method === 'POST'
+            && $log->request_url === $createPath && data_get($log->response_body, 'nium_file_id') === $fileId);
+        if ($upload === null) {
+            throw new RuntimeException('Manual KYC requires retained Nium upload evidence bound to the applicant document.');
+        }
+        $request = $this->verifiedFileEvidenceBody($upload, 'request');
+        $response = $this->verifiedFileEvidenceBody($upload, 'response');
+        $parts = $request['parts'] ?? null;
+        $fileParts = is_array($parts) ? collect($parts)->where('name', 'file')->values() : collect();
+        $metadataParts = is_array($parts) ? collect($parts)->where('name', 'metadata')->values() : collect();
+        $file = $fileParts->count() === 1 ? $fileParts->sole() : [];
+        $metadata = $metadataParts->count() === 1 ? ($metadataParts->sole()['body'] ?? []) : [];
+        if (($request['capture_type'] ?? null) !== 'multipart_metadata'
+            || ! is_array($file) || ! is_array($metadata)
+            || ($file['document_id'] ?? null) !== (int) $document->id
+            || ($file['byte_length'] ?? null) !== $document->file_size || $document->file_size <= 0
+            || ($metadata['documentType'] ?? null) !== $documentType
+            || ($metadata['isVerified'] ?? null) !== true
+            || ($metadata['environment'] ?? null) !== (app()->environment('production') ? 'production' : 'sandbox')
+            || ($response['id'] ?? null) !== $fileId) {
+            throw new RuntimeException('Manual KYC upload evidence does not match the approved applicant document.');
+        }
+
+        // The newest retained observation must be valid; never fall back past a
+        // later failed/corrupt/PROCESSING observation to an old AVAILABLE response.
+        $latest = $logs->first();
+        if ($latest === null || ! (($latest->request_method === 'POST' && $latest->request_url === $createPath)
+            || ($latest->request_method === 'GET' && $latest->request_url === $detailsPath))) {
+            throw new RuntimeException('Manual KYC file availability evidence has an incompatible provider endpoint.');
+        }
+        $available = $this->verifiedFileEvidenceBody($latest, 'response');
+        if (($available['id'] ?? null) !== $fileId || ($available['state'] ?? null) !== 'AVAILABLE') {
+            throw new RuntimeException('Manual KYC requires trusted current AVAILABLE Nium file evidence.');
+        }
+
+        return $fileId;
+    }
+
+    private function verifiedFileEvidenceBody(ApiRequestLog $log, string $side): array
+    {
+        $evidence = $log->niumExchangeEvidence;
+        $raw = $evidence?->{'raw_'.$side.'_body'};
+        if ($log->is_success !== true || (int) $log->response_status < 200 || (int) $log->response_status >= 300
+            || $evidence?->response_received !== true || $evidence->capture_version !== 1
+            || $evidence->request_method !== $log->request_method
+            || $evidence->request_url !== $log->request_url || ! is_string($raw)
+            || strlen($raw) !== $evidence->{$side.'_byte_length'}
+            || ! is_string($evidence->{$side.'_body_sha256'})
+            || ! hash_equals($evidence->{$side.'_body_sha256'}, hash('sha256', $raw))) {
+            throw new RuntimeException('Manual KYC file evidence is missing, unsuccessful or fails integrity validation.');
+        }
+        $body = json_decode($raw, true);
+        if (! is_array($body) || array_is_list($body)) {
+            throw new RuntimeException('Manual KYC file evidence is not a provider JSON object.');
+        }
+
+        return $body;
+    }
+
     /**
-     * The cache lock prevents concurrent uploads during normal execution. It cannot provide
-     * exactly-once delivery if Nium accepts the file and the process dies before nium_file_id
-     * is persisted. Eliminating that crash window requires a Nium-confirmed idempotency or
-     * file-recovery contract; x-request-id is not treated as an idempotency key here.
+     * The cache lock is an optimization. Standard onboarding additionally uses its durable
+     * per-document dispatch fence. The separate legacy correction path retains its existing
+     * unknown-upload hold; x-request-id is not treated as a provider idempotency key.
      */
-    private function prepareDocument(KycDocument $document, User $user): string
+    private function prepareDocument(KycDocument $document, User $user, ?array $operation = null, bool $manual = false): string
     {
         $lock = $this->documentLock($document);
 
@@ -130,23 +228,28 @@ class NiumCustomerDocumentPreparationService
         }
 
         if ($acquired !== true) {
+            if ($manual) throw new RuntimeException('The reviewed passport is already being prepared for Nium.');
             return 'PROCESSING';
         }
 
         try {
-            return $this->prepareLockedDocument($document, $user);
+            return $this->prepareLockedDocument($document, $user, $operation);
         } finally {
             $lock->release();
         }
     }
 
-    private function prepareLockedDocument(KycDocument $document, User $user): string
+    private function prepareLockedDocument(KycDocument $document, User $user, ?array $operation = null): string
     {
+        if ($operation !== null) $this->fileService->assertApprovedPreparation($document, $user, $operation);
         $document->refresh();
         $fileId = $this->metadataString($document, 'nium_file_id');
+        $verifyManualFile = $operation !== null
+            && app(NiumHkApprovedKycMethod::class)->usesManualWorkflow((int) $user->id);
 
         if ($fileId === null) {
-            $created = $this->fileService->createFile($document, $user);
+            $created = $this->fileService->createFile($document, $user, $operation);
+            $document->refresh();
             $persistedFileId = $this->metadataString($document, 'nium_file_id');
 
             if (
@@ -159,7 +262,7 @@ class NiumCustomerDocumentPreparationService
 
             $state = $this->acceptedState($document, $created['state'] ?? null);
 
-            if ($state === 'PROCESSING') {
+            if ($verifyManualFile || $state === 'PROCESSING') {
                 $details = $this->fileService->refreshDocumentState($document, $user);
 
                 return $this->acceptedState($document, $details['state'] ?? null);
@@ -170,6 +273,18 @@ class NiumCustomerDocumentPreparationService
 
         if (! Str::isUuid($fileId)) {
             throw new RuntimeException("KYC document [{$document->getKey()}] has an invalid Nium file id.");
+        }
+
+        if ($operation !== null && ($verifyManualFile || data_get($document->metadata, 'nium_file_recovery_requires_verification') === true)) {
+            // Verify the current state of reused standard Manual files through authenticated details.
+            $details = $this->fileService->refreshDocumentState($document, $user);
+            $state = $this->acceptedState($document, $details['state'] ?? null);
+            \App\Services\Wallet\Concurrency\OwnerFirst::users([$user->id], function () use ($document, $fileId): void {
+                $current = KycDocument::query()->whereKey($document->id)->lockForUpdate()->sole();
+                if ($this->metadataString($current, 'nium_file_id') !== $fileId) throw new RuntimeException('Recovered file identity changed during verification.');
+                $current->update(['metadata' => [...(array) $current->metadata, 'nium_file_recovery_requires_verification' => false]]);
+            });
+            return $state;
         }
 
         $state = $this->normalizedState($document);

@@ -2,9 +2,11 @@
 
 namespace App\Http\Resources\User;
 
+use App\Services\Nium\NiumBeneficiaryPayoutMethodResolver;
+use App\Services\Nium\NiumSgdLocalPayoutGate;
+use App\Support\BeneficiaryEditFields;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
-use Illuminate\Support\Arr;
 
 class BeneficiaryResource extends JsonResource
 {
@@ -20,8 +22,22 @@ class BeneficiaryResource extends JsonResource
             'email' => $this->email,
             'phone' => $this->phone,
             'country_code' => $this->country_code,
+            'bank_country_code' => $this->bank_country_code,
+            'destination_country_code' => $this->resource->destinationCountry(),
             'currency' => $this->currency,
-            'payout_method' => $this->payout_method,
+            'payout_method' => filled($this->payout_method) ? $this->payout_method
+                : (strtolower((string) $this->provider?->code) === 'nium'
+                    ? app(NiumBeneficiaryPayoutMethodResolver::class)->resolve($this->resource) : null),
+            'edit_fields' => (object) BeneficiaryEditFields::forBeneficiary($this->resource),
+            'standard_usd_swift_admission' => $this->when($this->bank_country_code === 'BH'
+                && strtolower((string) $this->provider?->code) === 'nium',
+                fn () => app(\App\Services\Nium\NiumStandardUsdSwiftAdmission::class)->projection($this->resource)),
+            'payout_admission' => $this->when(
+                $this->country_code === 'SG' && $this->resource->destinationCountry() === 'SG'
+                    && $this->currency === 'SGD'
+                    && strtolower((string) $this->provider?->code) === 'nium',
+                fn () => NiumSgdLocalPayoutGate::admission($this->resource),
+            ),
             'bank_name' => $this->bank_name,
             'bank_code' => $this->bank_code,
             'branch_code' => $this->branch_code,
@@ -34,12 +50,6 @@ class BeneficiaryResource extends JsonResource
             'state' => $this->state,
             'postal_code' => $this->postal_code,
             'status' => $this->status,
-            'raw_data' => [
-                'nium' => Arr::only((array) data_get($this->raw_data, 'nium', []), [
-                    'payoutMethod', 'bankAccountType', 'beneficiaryBankAccountType', 'beneficiaryContactCountryCode',
-                    'remitterBeneficiaryRelationship', 'bankCodeType', 'branchCodeType', 'routingInfo', 'additionalFields',
-                ]),
-            ],
             'created_at' => $this->created_at,
             'updated_at' => $this->updated_at,
         ];

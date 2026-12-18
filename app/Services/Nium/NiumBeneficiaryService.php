@@ -5,15 +5,18 @@ namespace App\Services\Nium;
 use App\Models\Beneficiary;
 use App\Models\IntegrationProvider;
 use App\Services\Integrations\Contracts\BeneficiaryProvider;
+use App\Services\Integrations\BeneficiaryOperationService;
+use App\Services\Integrations\CoordinatesBeneficiaryOperations;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
 
 class NiumBeneficiaryService implements BeneficiaryProvider
 {
+    use CoordinatesBeneficiaryOperations;
+
     public const CLIENT_LEGAL_ENTITY = 'HK';
 
     public function __construct(
@@ -24,24 +27,55 @@ class NiumBeneficiaryService implements BeneficiaryProvider
         private readonly NiumBeneficiaryRequirementsService $requirementsService,
     ) {}
 
-    public function payoutMethods(Beneficiary $beneficiary): array
+    public function payoutMethods(Beneficiary $beneficiary, bool $standard = false): array
     {
         $beneficiary->loadMissing('user.profile');
         $this->accountStateService->assertEligible($beneficiary->user);
 
-        return $this->corridorService->beneficiaryPayoutMethods($beneficiary);
+        if (! $standard) return $this->corridorService->beneficiaryPayoutMethods($beneficiary);
+        $methods = [];
+        foreach ($this->corridorService->beneficiaryPayoutMethods($beneficiary, allowConfigured: false, standard: true) as $method) {
+            try {
+                app(NiumStandardBeneficiaryDataContext::class)->acquire($beneficiary, $method);
+                $methods[] = $method;
+            } catch (NiumUnsupportedBeneficiaryCorridor) {}
+        }
+        if ($methods === []) throw new NiumUnsupportedBeneficiaryCorridor('No matching customer corridor is supported.');
+        return $methods;
     }
 
-    public function requirements(Beneficiary $beneficiary): array
+    public function assertLocalBeneficiaryOperation(Beneficiary $beneficiary, string $action): void
+    {
+        if (! filled($beneficiary->external_beneficiary_id)) return;
+        if ((string) config('services.nium.beneficiary_'.$action.'_endpoint', '') === '') {
+            throw new RuntimeException('Nium beneficiary '.$action.' endpoint is not configured.');
+        }
+        if (! (bool) config('services.nium.beneficiary_'.$action.'_enabled', false)) {
+            throw new RuntimeException('Nium beneficiary '.$action.' is not enabled for this client entitlement.');
+        }
+    }
+
+    public function requirements(Beneficiary $beneficiary, bool $standard = false): array
     {
         $beneficiary->loadMissing('user.profile');
         $this->accountStateService->assertEligible($beneficiary->user);
         $nium = (array) data_get($beneficiary->raw_data, 'nium', []);
-        $corridor = $this->corridorService->assertSupported($beneficiary, (string) ($nium['payoutMethod'] ?? $nium['payout_method'] ?? 'SWIFT'), []);
+        $standard = $standard || $beneficiary->operationContext?->client_request_id !== null;
+        $method = (string) ($nium['payoutMethod'] ?? $nium['payout_method'] ?? 'SWIFT');
+        $scope = null;
+        if ($standard) {
+            $context = app(NiumStandardBeneficiaryDataContext::class);
+            $beneficiary->standardCreateEvidence = $context->acquire($beneficiary, $method);
+            $corridor = $beneficiary->standardCreateEvidence['corridor'];
+            $scope = ['scope' => $beneficiary->standardCreateEvidence['scope'], 'company_country' => $beneficiary->country_code];
+        } else {
+            $corridor = $this->corridorService->assertSupported($beneficiary, $method, []);
+        }
 
         try {
-            $schema = $this->requirementsService->requirements($beneficiary->user, $corridor);
+            $schema = $this->requirementsService->requirements($beneficiary->user, $corridor, $scope);
             $this->requirementsService->assertMatchesCorridor($schema, $corridor);
+            if ($standard) $beneficiary->standardCreateEvidence = $context->withSchema($beneficiary->standardCreateEvidence, $schema);
         } catch (RuntimeException|ConnectionException) {
             throw ValidationException::withMessages(['raw_data.nium' => 'Beneficiary requirements are unavailable. Retry before saving.']);
         }
@@ -49,7 +83,7 @@ class NiumBeneficiaryService implements BeneficiaryProvider
         return [$corridor, $schema];
     }
 
-    public function createBeneficiary(IntegrationProvider $provider, Beneficiary $beneficiary): Beneficiary
+    protected function performCreateBeneficiary(IntegrationProvider $provider, Beneficiary $beneficiary): Beneficiary
     {
         [$corridor, $schema] = $this->requirements($beneficiary);
 
@@ -58,19 +92,25 @@ class NiumBeneficiaryService implements BeneficiaryProvider
 
     public function createValidatedBeneficiary(IntegrationProvider $provider, Beneficiary $beneficiary, array $selectedCorridor, NiumBeneficiaryRequirementsResult $schema): Beneficiary
     {
+        if ($beneficiary->operationContext === null) {
+            return app(BeneficiaryOperationService::class)->execute($provider, $beneficiary, 'create',
+                fn (Beneficiary $snapshot) => $this->createValidatedBeneficiary($provider, $snapshot, $selectedCorridor, $schema));
+        }
         $beneficiary->loadMissing('user.profile');
         $this->accountStateService->assertEligible($beneficiary->user);
         $this->requirementsService->assertMatchesCorridor($schema, $selectedCorridor);
         $payload = $this->validatedPayload($beneficiary, $schema);
         $this->verifyAccountIfRequested($beneficiary);
 
-        $requestId = (string) Str::uuid();
+        $requestId = BeneficiaryOperationService::requestId($beneficiary);
+        $receivingScope = ['client' => $this->niumService->clientId(), 'customer' => $this->niumService->customerId($beneficiary->user)];
+        BeneficiaryOperationService::beginMutation($beneficiary, 'create', $payload, $receivingScope);
         $response = $this->niumService->postWithRequestId(
             path: $this->niumService->path(
                 (string) config('services.nium.beneficiary_endpoint'),
                 [
-                    'client' => $this->niumService->clientId(),
-                    'customer' => $this->niumService->customerId($beneficiary->user),
+                    'client' => $receivingScope['client'],
+                    'customer' => $receivingScope['customer'],
                 ],
             ),
             payload: $payload,
@@ -83,8 +123,17 @@ class NiumBeneficiaryService implements BeneficiaryProvider
         return $this->handleWriteResponse($provider, $beneficiary, $response, 'create', $payload, $requestId);
     }
 
-    private function validatedPayload(Beneficiary $beneficiary, NiumBeneficiaryRequirementsResult $schema): array
+    public function validatedPayload(Beneficiary $beneficiary, NiumBeneficiaryRequirementsResult $schema): array
     {
+        if ($beneficiary->operationContext?->client_request_id !== null) {
+            if (filled($beneficiary->iban) && ! NiumReceivingAccountIdentity::validSubmittedIban($beneficiary->iban)) {
+                throw ValidationException::withMessages(['iban' => 'Enter a valid IBAN with the correct length and checksum.']);
+            }
+            $context = app(NiumStandardBeneficiaryDataContext::class);
+            $context->assertCurrent($beneficiary, $beneficiary->standardCreateEvidence, requireSchema: true);
+            if ($schema->scope !== ['scope' => $beneficiary->standardCreateEvidence['scope'], 'company_country' => $beneficiary->country_code]
+                || $schema->schemaFingerprint !== $beneficiary->standardCreateEvidence['schema']['fingerprint']) throw new RuntimeException('Standard schema binding mismatch.');
+        }
         $corridor = $this->validateCorridor($beneficiary, $schema);
         $payload = $this->buildBeneficiaryPayload($beneficiary);
         foreach ((array) data_get($beneficiary->raw_data, 'nium.additionalFields', []) as $name => $value) {
@@ -131,13 +180,15 @@ class NiumBeneficiaryService implements BeneficiaryProvider
         }
 
         $payload = $this->buildAccountVerificationPayload($beneficiary, $nium);
-        $requestId = (string) Str::uuid();
+        $requestId = BeneficiaryOperationService::requestId($beneficiary, verification: true);
+        $scope = ['client' => $this->niumService->clientId(), 'customer' => $this->niumService->customerId($beneficiary->user)];
+        BeneficiaryOperationService::beginMutation($beneficiary, 'account_verification', receivingScope: $scope);
         $response = $this->niumService->postWithRequestId(
             path: $this->niumService->path(
                 (string) config('services.nium.account_verification_endpoint'),
                 [
-                    'client' => $this->niumService->clientId(),
-                    'customer' => $this->niumService->customerId($beneficiary->user),
+                    'client' => $scope['client'],
+                    'customer' => $scope['customer'],
                 ],
             ),
             payload: $payload,
@@ -150,7 +201,7 @@ class NiumBeneficiaryService implements BeneficiaryProvider
         if (! $response->successful()) {
             $responseData = $response->json() ?? ['raw' => $response->body()];
 
-            $beneficiary->update([
+            BeneficiaryOperationService::write($beneficiary, [
                 'status' => 'verification_failed',
                 'raw_data' => $this->mergeSafeOperationalData($beneficiary, $responseData),
             ]);
@@ -160,12 +211,12 @@ class NiumBeneficiaryService implements BeneficiaryProvider
 
         $responseData = $response->json() ?? ['raw' => $response->body()];
 
-        $beneficiary->update([
+        BeneficiaryOperationService::write($beneficiary, [
             'raw_data' => $this->mergeSafeOperationalData($beneficiary, $responseData),
         ]);
     }
 
-    public function updateBeneficiary(IntegrationProvider $provider, Beneficiary $beneficiary): Beneficiary
+    protected function performUpdateBeneficiary(IntegrationProvider $provider, Beneficiary $beneficiary): Beneficiary
     {
         $beneficiary->loadMissing('user.profile');
         $this->accountStateService->assertEligible($beneficiary->user);
@@ -185,7 +236,9 @@ class NiumBeneficiaryService implements BeneficiaryProvider
 
         [, $schema] = $this->requirements($beneficiary);
         $payload = $this->validatedPayload($beneficiary, $schema);
-        $response = $this->niumService->put(
+        BeneficiaryOperationService::beginMutation($beneficiary, 'update');
+        $requestId = BeneficiaryOperationService::requestId($beneficiary);
+        $response = $this->niumService->putWithRequestId(
             path: $this->niumService->path(
                 $endpoint,
                 [
@@ -196,12 +249,15 @@ class NiumBeneficiaryService implements BeneficiaryProvider
             ),
             payload: $payload,
             user: $beneficiary->user,
+            requestId: $requestId,
+            operation: 'beneficiary_update',
+            externalReference: (string) $beneficiary->id,
         );
 
-        return $this->handleWriteResponse($provider, $beneficiary, $response, 'update', $payload);
+        return $this->handleWriteResponse($provider, $beneficiary, $response, 'update', $payload, $requestId);
     }
 
-    public function deleteBeneficiary(IntegrationProvider $provider, Beneficiary $beneficiary): void
+    protected function performDeleteBeneficiary(IntegrationProvider $provider, Beneficiary $beneficiary): void
     {
         $beneficiary->loadMissing('user');
 
@@ -218,6 +274,7 @@ class NiumBeneficiaryService implements BeneficiaryProvider
             throw new RuntimeException('Nium beneficiary delete is not enabled for this client entitlement.');
         }
 
+        BeneficiaryOperationService::beginMutation($beneficiary, 'delete');
         $response = $this->niumService->delete(
             path: $this->niumService->path(
                 $endpoint,
@@ -233,13 +290,47 @@ class NiumBeneficiaryService implements BeneficiaryProvider
         if (! $response->successful()) {
             $responseData = $response->json() ?? ['raw' => $response->body()];
 
-            $beneficiary->update([
+            BeneficiaryOperationService::write($beneficiary, [
                 'status' => 'delete_failed',
                 'raw_data' => $this->safeOperationalData($responseData),
             ]);
 
             throw new RuntimeException("{$provider->name} beneficiary deletion failed.");
         }
+    }
+
+    /**
+     * Local authorization evidence from the same effective recipient inputs as registration.
+     * Includes names/account type, bank account, typed routing, proxy/card destination,
+     * recipient identification/address and schema-supplied beneficiary inputs. Never
+     * include provider responses, verification evidence, diagnostics or timestamps.
+     */
+    public function receivingAccountBinding(Beneficiary $beneficiary): array
+    {
+        $payload = $this->buildBeneficiaryPayload($beneficiary);
+        foreach ((array) data_get($beneficiary->raw_data, 'nium.additionalFields', []) as $name => $value) {
+            if ($value !== null && $value !== '' && ! array_key_exists($name, $payload)) {
+                $payload[$name] = $value;
+            }
+        }
+
+        return $this->canonicalReceivingAccount($payload);
+    }
+
+    private function canonicalReceivingAccount(array $values): array
+    {
+        // The registration builder already resolves aliases and omits absent/null/empty
+        // optional inputs. Preserve significant values (including account leading zeros).
+        foreach ($values as $key => $value) {
+            if (is_array($value)) {
+                $values[$key] = $this->canonicalReceivingAccount($value);
+            }
+        }
+        if (! array_is_list($values)) {
+            ksort($values, SORT_STRING);
+        }
+
+        return $values;
     }
 
     private function buildBeneficiaryPayload(Beneficiary $beneficiary): array
@@ -252,7 +343,7 @@ class NiumBeneficiaryService implements BeneficiaryProvider
             'beneficiaryContactNumber' => $beneficiary->phone,
             'beneficiaryAccountType' => $this->beneficiaryAccountType($beneficiary),
             'beneficiaryEmail' => $beneficiary->email,
-            'destinationCountry' => $beneficiary->country_code,
+            'destinationCountry' => $beneficiary->destinationCountry(),
             'destinationCurrency' => $beneficiary->currency,
             'payoutMethod' => strtoupper((string) ($nium['payoutMethod'] ?? $nium['payout_method'] ?? 'SWIFT')),
             'beneficiaryName' => $this->beneficiaryName($beneficiary),
@@ -310,7 +401,7 @@ class NiumBeneficiaryService implements BeneficiaryProvider
             : ($providerBeneficiaryId ?? $beneficiary->external_beneficiary_id);
 
         if (! $response->successful() || ! filled($resolvedBeneficiaryId)) {
-            $beneficiary->update([
+            BeneficiaryOperationService::write($beneficiary, [
                 'status' => "{$action}_failed",
                 'raw_data' => $this->mergeSafeOperationalData($beneficiary, $responseData),
             ]);
@@ -318,14 +409,14 @@ class NiumBeneficiaryService implements BeneficiaryProvider
             throw new NiumBeneficiaryWriteException($response, "beneficiary_{$action}", $requestId);
         }
 
-        $beneficiary->update([
+        BeneficiaryOperationService::write($beneficiary, [
             'external_beneficiary_id' => $resolvedBeneficiaryId,
             'status' => $this->normalizeBeneficiaryStatus($payload['status'] ?? 'ACTIVE'),
             'payout_method' => strtoupper((string) $requestPayload['payoutMethod']),
             'raw_data' => $this->mergeSuccessfulWriteData($beneficiary, $responseData, $requestPayload),
         ]);
 
-        return $beneficiary->fresh();
+        return BeneficiaryOperationService::current($beneficiary);
     }
 
     private function routingInfo(Beneficiary $beneficiary, array $nium): array
@@ -416,7 +507,7 @@ class NiumBeneficiaryService implements BeneficiaryProvider
         $verification = (array) ($nium['account_verification'] ?? []);
         $payload = [
             'destinationCurrency' => $beneficiary->currency,
-            'destinationCountry' => $beneficiary->country_code,
+            'destinationCountry' => $beneficiary->destinationCountry(),
             'beneficiary' => array_filter([
                 'name' => $this->beneficiaryName($beneficiary),
                 'accountType' => $this->accountType($beneficiary),
@@ -487,7 +578,12 @@ class NiumBeneficiaryService implements BeneficiaryProvider
         $nium = (array) (($beneficiary->raw_data ?? [])['nium'] ?? []);
         $payoutMethod = strtoupper((string) ($nium['payoutMethod'] ?? $nium['payout_method'] ?? 'SWIFT'));
         // Select the corridor before attempting to construct typed routing codes.
-        $corridor = $this->corridorService->assertSupported($beneficiary, $payoutMethod, []);
+        if ($beneficiary->standardCreateEvidence !== null) {
+            app(NiumStandardBeneficiaryDataContext::class)->assertCurrent($beneficiary, $beneficiary->standardCreateEvidence);
+            $corridor = $beneficiary->standardCreateEvidence['corridor'];
+        } else {
+            $corridor = $this->corridorService->assertSupported($beneficiary, $payoutMethod, []);
+        }
         if ($schema !== null) {
             $this->requirementsService->assertMatchesCorridor($schema, $corridor);
         }

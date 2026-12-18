@@ -2,6 +2,7 @@
 
 namespace App\Services\Nium;
 
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Models\IntegrationProvider;
 use App\Models\User;
 use App\Services\Integrations\ProviderHttpClient;
@@ -11,6 +12,37 @@ use RuntimeException;
 
 class NiumService
 {
+    public function getDynamicPayoutTransactions(string $path, array $query, User $user, string $reference): Response
+    {
+        OwnerFirst::outside();
+        return $this->client('dynamic_payout_reconciliation', $reference, readOnly: true)->get($path, $query, $user);
+    }
+
+    public function postDynamicPayout(string $path, string $json, User $user, string $operationKey,
+        \App\Services\Nium\DynamicConfirmation\DynamicPayoutWireClaim $claim): Response
+    {
+        OwnerFirst::outside();
+        return $this->client('dynamic_payout_submit', $operationKey,
+            ['x-idempotency-id' => $operationKey, 'x-request-id' => $operationKey], dynamicPayoutClaim: $claim)
+            ->postExactJson($path, $json, $user);
+    }
+
+    /** Non-settling quote creation; retain the typed request's exact numeric token. */
+    public function postDynamicReferenceQuote(string $path,
+        \App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutQuoteRequest $quote,
+        User $user, string $reference, \Closure $beforeDispatch,
+        ?\App\Services\Nium\DynamicConfirmation\DynamicProductionAdmission $admission = null): Response
+    {
+        OwnerFirst::outside();
+        if (\App\Services\Nium\DynamicConfirmation\DynamicPayoutEnvironment::configured()->identity === 'production') {
+            if ($admission === null) throw new RuntimeException('dynamic_live_admission_denied');
+            $admission->assertQuote($quote, $user);
+        }
+        return $this->client('dynamic_payout_reference_quote', $reference,
+            beforeDispatch: $beforeDispatch, dynamicReferenceQuote: $quote, dynamicProductionAdmission: $admission)
+            ->postExactDynamicReferenceQuote($path, $user);
+    }
+
     public function __construct(
         private readonly NiumProviderAccountStateService $stateService,
     ) {}
@@ -21,9 +53,13 @@ class NiumService
         ?User $user = null,
         ?string $operation = null,
         ?string $externalReference = null,
+        ?\Closure $beforeDispatch = null,
+        ?\App\Services\Nium\DynamicConfirmation\DynamicPreparationGetAttempt $preparationAttempt = null,
     ): Response
     {
-        return $this->client($operation, $externalReference)->get($path, $query, $user);
+        OwnerFirst::outside();
+        return $this->client($operation, $externalReference, beforeDispatch: $beforeDispatch,
+            preparationAttempt: $preparationAttempt)->get($path, $query, $user);
     }
 
     public function post(
@@ -33,8 +69,12 @@ class NiumService
         ?int $relatedTransferId = null,
         ?string $operation = null,
         ?string $externalReference = null,
+        ?\Closure $beforeDispatch = null,
+        ?\App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutQuoteRequest $dynamicReferenceQuote = null,
     ): Response {
-        return $this->client($operation, $externalReference)->post($path, $payload, $user, $relatedTransferId);
+        OwnerFirst::outside();
+        return $this->client($operation, $externalReference, beforeDispatch: $beforeDispatch,
+            dynamicReferenceQuote: $dynamicReferenceQuote)->post($path, $payload, $user, $relatedTransferId);
     }
 
     public function postWithRequestId(
@@ -44,13 +84,15 @@ class NiumService
         string $requestId,
         ?string $operation = null,
         ?string $externalReference = null,
+        ?int $relatedTransferId = null,
     ): Response {
+        OwnerFirst::outside();
         if (! Str::isUuid($requestId)) {
             throw new RuntimeException('Nium x-request-id must be a UUID.');
         }
 
         return $this->client($operation, $externalReference, ['x-request-id' => $requestId])
-            ->post($path, $payload, $user);
+            ->post($path, $payload, $user, $relatedTransferId);
     }
 
     public function postSensitiveWithRequestId(
@@ -61,6 +103,7 @@ class NiumService
         ?string $operation = null,
         ?string $externalReference = null,
     ): Response {
+        OwnerFirst::outside();
         if (! Str::isUuid($requestId)) {
             throw new RuntimeException('Nium x-request-id must be a UUID.');
         }
@@ -76,6 +119,7 @@ class NiumService
         string $externalReference,
         string $clientName,
     ): Response {
+        OwnerFirst::outside();
         return $this->client(
             'onboarding_simulation_submit_kyc',
             $externalReference,
@@ -89,6 +133,7 @@ class NiumService
         User $user,
         string $externalReference
     ): Response {
+        OwnerFirst::outside();
         return $this->client(
            'transaction_simulation_transition',
            $externalReference,
@@ -97,6 +142,7 @@ class NiumService
 
     public function put(string $path, array $payload = [], ?User $user = null): Response
     {
+        OwnerFirst::outside();
         return $this->client()->put($path, $payload, $user);
     }
 
@@ -108,6 +154,7 @@ class NiumService
         ?string $operation = null,
         ?string $externalReference = null,
     ): Response {
+        OwnerFirst::outside();
         if (! Str::isUuid($requestId)) {
             throw new RuntimeException('Nium x-request-id must be a UUID.');
         }
@@ -118,6 +165,7 @@ class NiumService
 
     public function delete(string $path, array $payload = [], ?User $user = null): Response
     {
+        OwnerFirst::outside();
         return $this->client()->delete($path, $payload, $user);
     }
 
@@ -215,6 +263,12 @@ class NiumService
         ?string $externalReference = null,
         array $additionalHeaders = [],
         bool $persistRawExchange = true,
+        ?\Closure $beforeDispatch = null,
+        ?\App\Services\Nium\DynamicConfirmation\DynamicPayoutWireClaim $dynamicPayoutClaim = null,
+        bool $readOnly = false,
+        ?\App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutQuoteRequest $dynamicReferenceQuote = null,
+        ?\App\Services\Nium\DynamicConfirmation\DynamicProductionAdmission $dynamicProductionAdmission = null,
+        ?\App\Services\Nium\DynamicConfirmation\DynamicPreparationGetAttempt $preparationAttempt = null,
     ): ProviderHttpClient
     {
         $provider = $this->provider();
@@ -236,6 +290,12 @@ class NiumService
                 'external_reference' => $externalReference,
             ], static fn ($value): bool => $value !== null && $value !== ''),
             persistRawExchange: $persistRawExchange,
+            beforeDispatch: $beforeDispatch,
+            dynamicPayoutClaim: $dynamicPayoutClaim,
+            readOnlyVirtualAccountReconciliation: $readOnly,
+            dynamicReferenceQuote: $dynamicReferenceQuote,
+            dynamicProductionAdmission: $dynamicProductionAdmission,
+            preparationAttempt: $preparationAttempt,
         );
     }
 

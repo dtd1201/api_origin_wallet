@@ -3,6 +3,9 @@
 namespace App\Services\Nium;
 
 use App\Models\Beneficiary;
+use App\Services\Nium\DynamicConfirmation\DynamicCorridorDiscovery;
+use App\Services\Nium\DynamicConfirmation\ExactProviderJson;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
 use RuntimeException;
@@ -12,12 +15,12 @@ final class NiumSupportedCorridorService
     public function __construct(private readonly NiumService $niumService) {}
 
     /** Discover only the bank payout methods already supported by the wizard. */
-    public function beneficiaryPayoutMethods(Beneficiary $beneficiary): array
+    public function beneficiaryPayoutMethods(Beneficiary $beneficiary, bool $allowConfigured = true, bool $standard = false): array
     {
         $methods = [];
         foreach (['LOCAL', 'SWIFT'] as $method) {
             try {
-                $this->assertSupported($beneficiary, $method, []);
+                $this->assertSupported($beneficiary, $method, [], allowConfigured: $allowConfigured, standard: $standard);
                 $methods[] = $method;
             } catch (NiumUnsupportedBeneficiaryCorridor) {
                 // A successful lookup without an exact match does not admit this method.
@@ -30,16 +33,25 @@ final class NiumSupportedCorridorService
         return $methods;
     }
 
-    public function assertSupported(Beneficiary $beneficiary, string $payoutMethod, array $routingTypes): array
+    public function assertSupported(Beneficiary $beneficiary, string $payoutMethod, array $routingTypes,
+        bool $allowConfigured = true, ?array $recorded = null, bool $refresh = false, bool $standard = false): array
     {
+        // Opt-in strict evidence is confined to Standard registration; payout callers retain their contract.
+        if ($standard) $allowConfigured = false;
+        if ($standard && $recorded !== null) throw new RuntimeException('Standard registration requires verified provider discovery, not supplied corridor rows.');
         $accountType = in_array(strtolower((string) $beneficiary->beneficiary_type), ['company', 'business', 'corporate'], true)
             ? 'CORPORATE'
             : 'INDIVIDUAL';
-        $customerType = in_array(strtolower((string) $beneficiary->user?->profile?->user_type), ['company', 'business', 'corporate'], true)
+        // Payout policy uses the KYC applicant type. Prefer the same authoritative
+        // record here; older beneficiary-only integrations can lack a KYC profile.
+        $customer = $beneficiary->user;
+        $customerTypeValue = $customer?->kycProfile?->applicant_type
+            ?? $customer?->profile?->user_type;
+        $customerType = in_array(strtolower((string) $customerTypeValue), ['company', 'business', 'corporate'], true)
             ? 'CORPORATE'
             : 'INDIVIDUAL';
         $criteria = [
-            'destinationCountry' => strtoupper($beneficiary->country_code),
+            'destinationCountry' => strtoupper($beneficiary->destinationCountry()),
             'destinationCurrency' => strtoupper($beneficiary->currency),
             'payoutMethod' => strtoupper($payoutMethod),
             'beneficiaryAccountType' => $accountType,
@@ -48,30 +60,61 @@ final class NiumSupportedCorridorService
             'size' => 500,
             'order' => 'ASC',
         ];
-        $corridors = (array) config('services.nium.supported_corridors', []);
+        $corridors = $recorded ?? ($allowConfigured ? (array) config('services.nium.supported_corridors', []) : []);
 
-        if ($corridors === []) {
+        if ($corridors === [] && $recorded === null) {
             $endpoint = (string) config('services.nium.supported_corridors_endpoint', '');
             if ($endpoint === '') {
                 throw new RuntimeException('Nium supported-corridor lookup is not configured.');
             }
 
-            $cacheKey = 'nium:supported-corridor:v3:'.hash('sha256', json_encode($criteria));
-            $corridors = Cache::remember($cacheKey, (int) config('services.nium.supported_corridors_cache_seconds', 3600), function () use ($endpoint, $criteria, $beneficiary): array {
-                $response = $this->niumService->get(
-                    path: $this->niumService->path($endpoint, ['client' => $this->niumService->clientId()]),
-                    query: $criteria,
-                    user: $beneficiary->user,
-                );
+            $cacheKey = ($standard ? 'nium:supported-corridor:v5:' : 'nium:supported-corridor:v4:').hash('sha256', json_encode([
+                $criteria,
+                $this->niumService->clientId(),
+                config('services.nium.base_url'),
+                $endpoint,
+            ]));
+            $fetch = function () use ($endpoint, $criteria, $beneficiary, $standard, $cacheKey): array {
+                $started = now()->toISOString();
+                $read = function (int $page) use ($endpoint, $criteria, $beneficiary, $standard): array {
+                    $response = $this->niumService->get(
+                        path: $this->niumService->path($endpoint, ['client' => $this->niumService->clientId()]),
+                        query: [...$criteria, 'page' => $page, 'size' => $standard ? 100 : 500],
+                        user: $beneficiary->user,
+                    );
 
-                if (! $response->successful() || ! is_array($response->json())) {
-                    throw new RuntimeException('Nium supported-corridor lookup failed.');
+                    if (! $response->successful() || ! is_array($response->json())) {
+                        throw new RuntimeException('Nium supported-corridor lookup failed.');
+                    }
+
+                    $data = $response->json();
+                    if ($standard) ExactProviderJson::decode($response->body());
+
+                    return $data;
+                };
+                if (! $standard) {
+                    $data = $read(0);
+                    return array_is_list($data) ? $data : (array) ($data['content'] ?? []);
                 }
-
-                $data = $response->json();
-
-                return array_is_list($data) ? $data : (array) ($data['content'] ?? []);
-            });
+                $rows = DynamicCorridorDiscovery::collectPages($read);
+                return ['rows' => $rows, 'fetched_at' => $started,
+                    'signature' => hash_hmac('sha256', json_encode([$cacheKey, $rows, $started], JSON_THROW_ON_ERROR), (string) config('app.key'))];
+            };
+            $corridors = $refresh ? $fetch() : Cache::remember($cacheKey,
+                $standard ? max(1, min(3600, (int) config('services.nium.supported_corridors_cache_seconds', 3600)))
+                    : (int) config('services.nium.supported_corridors_cache_seconds', 3600), $fetch);
+            if ($standard) {
+                $rows = $corridors['rows'] ?? null;
+                $fetched = $corridors['fetched_at'] ?? null;
+                if (! is_array($rows) || ! is_string($fetched) || ! is_string($corridors['signature'] ?? null)
+                    || ! hash_equals(hash_hmac('sha256', json_encode([$cacheKey, $rows, $fetched], JSON_THROW_ON_ERROR), (string) config('app.key')), $corridors['signature'])
+                    || Carbon::parse($fetched)->isFuture()
+                    || Carbon::parse($fetched)->lt(now()->subSeconds(max(1, min(3600, (int) config('services.nium.supported_corridors_cache_seconds', 3600)))))) {
+                    throw new RuntimeException('Nium client corridor evidence is stale or unverified.');
+                }
+                $corridors = $rows;
+                $providerFetchedAt = $fetched;
+            }
         }
 
         unset($criteria['page'], $criteria['size'], $criteria['order']);
@@ -99,12 +142,16 @@ final class NiumSupportedCorridorService
             $allowedRouting = [strtoupper($match['routingCodeType'])];
         }
 
+        if ($routingTypes !== [] && $allowedRouting === []) {
+            throw new RuntimeException('Nium corridor is missing authoritative routing types.');
+        }
+
         foreach ($routingTypes as $routingType) {
             if ($allowedRouting !== [] && ! in_array(strtoupper($routingType), $allowedRouting, true)) {
                 throw new RuntimeException('The beneficiary routing type is not supported for this Nium corridor.');
             }
         }
 
-        return $match;
+        return isset($providerFetchedAt) ? [...$match, '_provider_fetched_at' => $providerFetchedAt] : $match;
     }
 }
