@@ -245,6 +245,12 @@ final class NiumTransferPolicy
         }
     }
 
+    /** Read-only selection adapter; creation and submission keep their own revalidation. */
+    public function assertPaymentSelection(User $user, IntegrationProvider $provider, Beneficiary $beneficiary): void
+    {
+        $this->assertCustomerAndBeneficiary($user, $provider, $beneficiary, $beneficiary->currency);
+    }
+
     private function assertCustomerAndBeneficiary(
         User $user,
         IntegrationProvider $provider,

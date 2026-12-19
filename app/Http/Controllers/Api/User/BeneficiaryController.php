@@ -13,6 +13,8 @@ use App\Services\Integrations\BeneficiaryCreateIntentStatus;
 use App\Models\BeneficiaryOperation;
 use App\Services\Nium\NiumBeneficiaryPayoutMethodResolver;
 use App\Services\Nium\NiumBeneficiaryService;
+use App\Services\Nium\NiumDynamicBeneficiaryOptions;
+use App\Services\Nium\DynamicConfirmation\DynamicPayoutEligibility;
 use App\Services\Nium\NiumBeneficiaryWriteException;
 use App\Services\Nium\NiumUnsupportedBeneficiaryCorridor;
 use App\Support\BeneficiaryEditFields;
@@ -25,6 +27,48 @@ use Throwable;
 
 class BeneficiaryController extends Controller
 {
+    public function dynamicOptions(Request $request, User $user, NiumDynamicBeneficiaryOptions $options,
+        DynamicPayoutEligibility $eligibility): JsonResponse
+    {
+        abort_unless((int) $request->user()?->id === (int) $user->id, 403);
+        $input = $request->validate([
+            'provider_account_id' => ['sometimes', 'integer', 'min:1'],
+            'destination_country' => ['required_with:destination_currency,payout_method,beneficiary_type', 'regex:/^[A-Z]{2}$/D'],
+            'destination_currency' => ['required_with:payout_method,beneficiary_type', 'regex:/^[A-Z]{3}$/D'],
+            'payout_method' => ['required_with:beneficiary_type', 'in:LOCAL,SWIFT'],
+            'beneficiary_type' => ['sometimes', 'in:individual,personal,business,company,corporate'],
+            'country_code' => ['required_with:beneficiary_type', 'regex:/^[A-Z]{2}$/D'],
+        ]);
+        if (isset($input['provider_account_id'])) {
+            abort_unless($user->providerAccounts()->whereKey($input['provider_account_id'])->exists(), 404);
+        }
+        try {
+            if (isset($input['provider_account_id'])
+                && (int) $eligibility->capabilityScope($user)['provider_account_id'] !== (int) $input['provider_account_id']) {
+                return response()->json(['code' => 'dynamic_entitlement_unavailable', 'payment_authorized' => false], 422);
+            }
+            return response()->json($options->options($user, $input));
+        } catch (NiumUnsupportedBeneficiaryCorridor) {
+            return response()->json(['code' => 'beneficiary_corridor_unsupported', 'payment_authorized' => false], 422);
+        } catch (ValidationException|\App\Services\Nium\NiumBeneficiarySchemaException) {
+            return response()->json(['code' => 'beneficiary_schema_unavailable', 'payment_authorized' => false], 502);
+        } catch (\Illuminate\Http\Client\ConnectionException) {
+            return response()->json(['code' => 'dynamic_provider_unavailable', 'payment_authorized' => false], 502);
+        } catch (\Throwable $failure) {
+            // Only fixed classifications cross the API boundary; never provider payloads/IDs or exception text.
+            $code = match ($failure->getMessage()) {
+                'dynamic_customer_corridor_response_contract_unavailable' => 'dynamic_provider_response_malformed',
+                'dynamic_customer_corridors_unavailable' => 'dynamic_provider_unavailable',
+                'Nium supported-corridor lookup failed.', 'Nium customer corridors unavailable.' => 'dynamic_provider_unavailable',
+                'dynamic_client_corridor_pagination_incomplete', 'dynamic_client_corridor_response_contract_unavailable'
+                    => 'dynamic_client_evidence_unavailable',
+                'dynamic_customer_capability_evidence_expired' => 'dynamic_capability_evidence_expired',
+                default => 'dynamic_entitlement_unavailable',
+            };
+            return response()->json(['code' => $code, 'payment_authorized' => false], $code === 'dynamic_entitlement_unavailable' ? 422 : 502);
+        }
+    }
+
     public function index(User $user): JsonResponse
     {
         return response()->json(

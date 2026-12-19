@@ -11,6 +11,8 @@ use App\Models\User;
 use App\Models\UserProviderAccount;
 use App\Services\Nium\NiumEntitlementEvidenceTransport;
 use App\Services\Nium\NiumService;
+use App\Services\Nium\NiumProviderAccountStateService;
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Domain\Nium\DynamicMultiCurrency\Financial\Decimal;
 use App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutAmountMode;
 use Brick\Math\BigDecimal;
@@ -27,6 +29,198 @@ final class DynamicPayoutEligibility
         'routing_code_type', 'client_legal_entity', 'ignoreLookup'];
 
     public function __construct(private readonly NiumService $nium) {}
+
+    /** Pre-registration discovery only. The registration adapter selects the same latest eligible account. */
+    public function capabilityScope(User $user): array
+    {
+        OwnerFirst::outside();
+        if (DB::transactionLevel() !== 0 || DB::connection()->getPdo()->inTransaction()) {
+            throw new RuntimeException('dynamic_eligibility_network_requires_no_transaction');
+        }
+        $owner = $user->fresh(['kycProfile']);
+        if ($owner === null) throw new RuntimeException('dynamic_entitlement_unavailable');
+        $account = app(NiumProviderAccountStateService::class)->assertEligible($owner);
+        $profile = $owner->kycProfile;
+        $country = $profile?->applicant_type === 'business'
+            ? ($profile->registered_country_code ?? $profile->country_code)
+            : ($profile?->residence_country_code ?? $profile?->country_code);
+        if ($owner->status !== 'active' || ! in_array($owner->kyc_status, ['approved', 'verified'], true)
+            || ! in_array($profile?->status, ['approved', 'verified'], true)
+            || ! in_array($profile?->applicant_type, ['individual', 'business'], true)
+            || ! is_string($country) || preg_match('/^[A-Z]{2}$/D', $country) !== 1
+            || $account->provider?->code !== 'nium' || $account->provider?->status !== 'active'
+            || $account->reconciliation_status !== 'reconciled'
+            || ! DynamicAccountEligibility::permitsAuxiliaryObservations($account->compliance_status, $account->odd_status)
+            || ! DynamicTransferConfirmationService::permitsRfi($account)
+            || $account->customer_id_verified_at->isFuture() || $account->wallet_id_verified_at->isFuture()) {
+            throw new RuntimeException('dynamic_entitlement_unavailable');
+        }
+        $environment = DynamicPayoutEnvironment::configured();
+        return ['owner_id' => (int) $owner->id, 'provider_id' => (int) $account->provider_id,
+            'provider_account_id' => (int) $account->id, 'customer' => $account->external_customer_id,
+            'wallet' => $account->external_account_id, 'client' => $this->nium->clientId(),
+            'origin' => $environment->origin, 'environment' => $environment->identity,
+            'customer_verified_at' => $account->customer_id_verified_at->toISOString(),
+            'wallet_verified_at' => $account->wallet_id_verified_at->toISOString(),
+            'customer_type' => $profile->applicant_type === 'business' ? 'CORPORATE' : 'INDIVIDUAL',
+            'customer_country' => $country, 'legal_entity' => \App\Services\Nium\NiumBeneficiaryService::CLIENT_LEGAL_ENTITY];
+    }
+
+    /** Customer-only listing: no full client scan and no financial authority acquisition. */
+    public function customerCapabilities(User $user): array
+    {
+        $scope = $this->capabilityScope($user);
+        $assertScope = function () use ($user, $scope): void {
+            if ($this->capabilityScope($user) !== $scope) throw new RuntimeException('dynamic_eligibility_scope_changed');
+        };
+        $credential = DynamicFinancialV2BeneficiaryObservation::credentialScope();
+        $key = 'nium:dynamic-customer-capabilities:v1:'.hash('sha256', json_encode([$scope, $credential], JSON_THROW_ON_ERROR));
+        $ttl = DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Corridors);
+        $record = Cache::get($key);
+        if (! $this->freshCapabilityRecord($record, $key, $scope, $ttl)) {
+            $started = now();
+            $path = $this->nium->path(NiumEntitlementEvidenceTransport::ENDPOINTS['customer_corridors'],
+                ['client' => $scope['client'], 'customer' => $scope['customer']]);
+            DynamicPayoutEnvironment::configured()->assertCustomerCorridorsReadEndpoint($path, $scope['client'], $scope['customer']);
+            $budget = DynamicAcquisitionBudget::start()->boundedBy($started->copy()->addSeconds($ttl));
+            $response = DynamicPreparationGet::run('dynamic_customer_corridor_listing', $path, [], $budget, $assertScope,
+                function (DynamicPreparationGetAttempt $attempt) use ($path, $scope, $user, $assertScope) {
+                    $sent = false;
+                    $response = $this->nium->get(path: $path, query: [], user: $user,
+                        operation: 'dynamic_customer_corridor_listing',
+                        beforeDispatch: function (Request $request) use ($assertScope, $scope, $path, &$sent): void {
+                            $assertScope();
+                            if ($sent || $request->method() !== 'GET' || $request->url() !== $scope['origin'].$path) {
+                                throw new RuntimeException('dynamic_eligibility_scope_changed');
+                            }
+                            $sent = true;
+                        }, preparationAttempt: $attempt);
+                    if (! $sent) throw new RuntimeException('dynamic_eligibility_scope_changed');
+                    return $response;
+                });
+            if ($response->status() !== 200) throw new RuntimeException('dynamic_customer_corridors_unavailable');
+            $body = $response->body();
+            if (strlen($body) > 1048576) throw new RuntimeException('dynamic_customer_corridor_response_contract_unavailable');
+            $record = ['body' => $body, 'scope' => $scope, 'observed_at' => $started->toISOString(),
+                'expires_at' => $started->copy()->addSeconds($ttl)->toISOString()];
+            $record['signature'] = $this->capabilitySignature($key, $record);
+        }
+        try {
+            ExactProviderJson::decode($record['body']);
+            $typed = json_decode($record['body'], false, 64, JSON_THROW_ON_ERROR);
+            if (! $typed instanceof \stdClass || ! is_array($typed->data ?? null)
+                || count(array_filter($typed->data, static fn ($row) => $row instanceof \stdClass
+                    && is_array($row->destination_country ?? null))) !== count($typed->data)) {
+                throw new RuntimeException('dynamic_customer_corridor_response_contract_unavailable');
+            }
+            $body = json_decode($record['body'], true, 64, JSON_THROW_ON_ERROR);
+            $projection = self::capabilityProjection($body);
+        } catch (\Throwable $failure) {
+            throw new RuntimeException('dynamic_customer_corridor_response_contract_unavailable', previous: $failure);
+        }
+        foreach (['clientHashId' => 'client', 'customerHashId' => 'customer', 'walletHashId' => 'wallet'] as $field => $name) {
+            if (array_key_exists($field, $body) && $body[$field] !== $scope[$name]) throw new RuntimeException('dynamic_eligibility_scope_changed');
+        }
+        $assertScope();
+        if (! $this->freshCapabilityRecord($record, $key, $scope, $ttl)
+            || $credential !== DynamicFinancialV2BeneficiaryObservation::credentialScope()) {
+            throw new RuntimeException('dynamic_customer_capability_evidence_expired');
+        }
+        // Reusing evidence never extends its original observation window.
+        Cache::put($key, $record, new \DateTimeImmutable($record['expires_at']));
+        return [...$projection, 'scope' => $scope, 'observed_at' => $record['observed_at'], 'expires_at' => $record['expires_at']];
+    }
+
+    /** Typed provider metadata remains distinct from the financial select()/equivalence contract. */
+    public static function capabilityProjection(array $body): array
+    {
+        // Reuse the unpaginated V1 envelope contract. Unlike financial select(),
+        // discovery distinguishes unknown string codes from broken record types.
+        self::assertCustomerEnvelope($body);
+        foreach ($body['data'] as $row) {
+            if (! is_array($row) || ! is_string($row['destination_currency'] ?? null) || $row['destination_currency'] === ''
+                || ! is_string($row['payout_method'] ?? null) || $row['payout_method'] === ''
+                || ! is_array($row['destination_country'] ?? null) || ! array_is_list($row['destination_country'])
+                || count(array_filter($row['destination_country'], static fn ($country) => is_string($country) && $country !== '')) !== count($row['destination_country'])) {
+                // A malformed row poisons the complete response, including when
+                // it belongs to an unsupported product. No partial verification.
+                throw new RuntimeException('dynamic_customer_corridor_response_contract_unavailable');
+            }
+        }
+        $tuples = [];
+        $unsupported = [];
+        $unsupportedSchemaRecords = 0;
+        foreach ($body['data'] as $row) {
+            if (! in_array($row['payout_method'], ['LOCAL', 'SWIFT'], true)) {
+                $unsupported[$row['payout_method']] = ($unsupported[$row['payout_method']] ?? 0) + 1;
+                continue;
+            }
+            $reasons = [];
+            $routing = $row['routing_code_type'] ?? null;
+            if (! is_string($routing) || $routing === '') $reasons[] = 'routing_missing_or_invalid';
+            elseif (! in_array($routing, ['SWIFT', 'BIC', 'ABA', 'ACH', 'SORT_CODE', 'SORTCODE', 'BSB', 'IFSC',
+                'BANK_CODE', 'BANKCODE', 'BRANCH_CODE', 'BRANCHCODE'], true)) {
+                $reasons[] = 'routing_unsupported';
+            }
+            if (preg_match('/^[A-Z]{3}$/D', $row['destination_currency']) !== 1) $reasons[] = 'currency_schema_unsupported';
+            if (array_diff(array_keys($row), self::CORRIDOR_FIELDS) !== []) $reasons[] = 'provider_metadata_unsupported';
+            if (array_key_exists('ignoreLookup', $row) && $row['ignoreLookup'] !== false) $reasons[] = 'lookup_semantics_unsupported';
+            if (array_key_exists('client_legal_entity', $row)
+                && (! is_array($row['client_legal_entity']) || ! array_is_list($row['client_legal_entity'])
+                    || count(array_filter($row['client_legal_entity'], 'is_string')) !== count($row['client_legal_entity']))) {
+                $reasons[] = 'legal_entity_schema_unsupported';
+            }
+            if ($row['destination_country'] === []) $reasons[] = 'destination_country_missing';
+            if ($reasons !== [] || count(array_filter($row['destination_country'], static fn ($country) => preg_match('/^[A-Z]{2}$/D', $country) === 1)) !== count($row['destination_country'])) {
+                $unsupportedSchemaRecords++;
+            }
+            foreach ($row['destination_country'] as $country) {
+                $tupleReasons = $reasons;
+                if (preg_match('/^[A-Z]{2}$/D', $country) !== 1) $tupleReasons[] = 'country_schema_unsupported';
+                $key = $country.'|'.$row['destination_currency'].'|'.$row['payout_method'];
+                $tuples[$key] ??= ['destination_country' => $country, 'destination_currency' => $row['destination_currency'],
+                    'payout_method' => $row['payout_method'], 'routing_variants' => [], 'reason_codes' => []];
+                // Retain correlated metadata per variant rather than inventing one default routing code.
+                $variant = array_intersect_key($row, array_flip(['routing_code_type', 'client_legal_entity', 'ignoreLookup']));
+                ksort($variant, SORT_STRING);
+                if (! in_array($variant, $tuples[$key]['routing_variants'], true)) $tuples[$key]['routing_variants'][] = $variant;
+                $tuples[$key]['reason_codes'] = array_values(array_unique([...$tuples[$key]['reason_codes'], ...$tupleReasons]));
+            }
+        }
+        ksort($tuples, SORT_STRING);
+        ksort($unsupported, SORT_STRING);
+        foreach ($tuples as &$tuple) {
+            $tuple['status'] = $tuple['reason_codes'] === [] ? 'SUPPORTED_CANDIDATE' : 'UNSUPPORTED_SCHEMA_OR_ROUTING';
+            $tuple['eligible'] = false;
+            $tuple['payment_authorized'] = false;
+        }
+        unset($tuple);
+        return ['status' => $body['data'] === [] ? 'ENTITLEMENT_UNAVAILABLE' : 'CANDIDATES_ONLY',
+            'response_integrity' => 'VALID_ENVELOPE_AND_RECORD_TYPES', 'provider_record_count' => count($body['data']),
+            'unsupported_product_methods' => $unsupported, 'unsupported_schema_records' => $unsupportedSchemaRecords,
+            'tuples' => array_values($tuples), 'payment_authorized' => false];
+    }
+
+    private function freshCapabilityRecord(mixed $record, string $key, array $scope, int $ttl): bool
+    {
+        if (! is_array($record) || ! is_string($record['body'] ?? null) || ($record['scope'] ?? null) !== $scope
+            || ! is_string($record['observed_at'] ?? null) || ! is_string($record['expires_at'] ?? null)
+            || ! is_string($record['signature'] ?? null)) return false;
+        $signature = $record['signature'];
+        unset($record['signature']);
+        if (! hash_equals($this->capabilitySignature($key, $record), $signature)) return false;
+        try {
+            $observed = new \DateTimeImmutable($record['observed_at']);
+            $expires = new \DateTimeImmutable($record['expires_at']);
+        } catch (\Throwable) { return false; }
+        return $observed <= now()->toDateTimeImmutable() && $expires > now()->toDateTimeImmutable()
+            && $expires > $observed && $expires <= $observed->modify('+'.$ttl.' seconds');
+    }
+
+    private function capabilitySignature(string $key, array $record): string
+    {
+        return hash_hmac('sha256', json_encode([$key, $record], JSON_THROW_ON_ERROR), (string) config('app.key'));
+    }
 
     /** Customer-scoped corridor support only; pricing and instruction admission remain separate. */
     public function discover(User $user, Beneficiary $beneficiary, array $binding, ?DynamicAcquisitionBudget $budget = null): array
@@ -83,14 +277,7 @@ final class DynamicPayoutEligibility
     /** Safe destination discovery only. No catalogue, registration, schema or pricing authority is inferred. */
     public static function corridorTuples(array $body): array
     {
-        if (! is_array($body['data'] ?? null) || ! array_is_list($body['data'])
-            || count($body['data']) > 10000
-            || (array_key_exists('totalPages', $body) && $body['totalPages'] !== 1 && $body['totalPages'] !== 0)
-            || (array_key_exists('hasMore', $body) && $body['hasMore'] !== false)
-            || ($body['nextPage'] ?? null) !== null) {
-            // The retained V1 contract is an unpaginated data[] envelope. Never invent V3 paging for it.
-            throw new RuntimeException('dynamic_customer_corridor_response_contract_unavailable');
-        }
+        self::assertCustomerEnvelope($body);
         $tuples = [];
         foreach ($body['data'] as $row) {
             if (! is_array($row) || ! is_string($row['destination_currency'] ?? null)
@@ -124,6 +311,18 @@ final class DynamicPayoutEligibility
         }
         unset($tuple);
         return array_values($tuples);
+    }
+
+    private static function assertCustomerEnvelope(array $body): void
+    {
+        if (! is_array($body['data'] ?? null) || ! array_is_list($body['data'])
+            || count($body['data']) > 10000
+            || (array_key_exists('totalPages', $body) && $body['totalPages'] !== 1 && $body['totalPages'] !== 0)
+            || (array_key_exists('hasMore', $body) && $body['hasMore'] !== false)
+            || ($body['nextPage'] ?? null) !== null) {
+            // The retained V1 contract is an unpaginated data[] envelope. Never invent V3 paging for it.
+            throw new RuntimeException('dynamic_customer_corridor_response_contract_unavailable');
+        }
     }
 
     /** Only after corridorTuples() validates the envelope and every row's tuple identity. */

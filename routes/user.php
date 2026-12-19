@@ -63,6 +63,8 @@ Route::post('users/{user}/identity-verification-sessions/{identityVerificationSe
 Route::post('users/{user}/identity-verification-sessions/{identityVerificationSession}/complete', [IdentityVerificationController::class, 'complete']);
 
 Route::middleware('profile.complete')->group(function (): void {
+    Route::get('users/{user}/nium/payment-flow', \App\Http\Controllers\Api\User\NiumPaymentFlowController::class)
+        ->middleware(\App\Http\Middleware\AuthNoStore::class);
     Route::get('users/{user}/provider-accounts', [ProviderAccountController::class, 'index']);
     Route::get('users/{user}/provider-accounts/{provider}', [ProviderAccountController::class, 'show']);
     Route::get('users/{user}/provider-accounts/{provider}/virtual-accounts', [ProviderAccountController::class, 'virtualAccounts']);
@@ -85,6 +87,8 @@ Route::middleware('profile.complete')->group(function (): void {
     Route::get('users/{user}/bank-accounts', [BankAccountController::class, 'index']);
     Route::get('users/{user}/bank-accounts/{bankAccount}', [BankAccountController::class, 'show']);
 
+    Route::get('users/{user}/beneficiaries/dynamic-options', [BeneficiaryController::class, 'dynamicOptions'])
+        ->middleware(\App\Http\Middleware\AuthNoStore::class);
     Route::get('users/{user}/beneficiaries/requirements', [BeneficiaryController::class, 'requirements']);
     Route::get('users/{user}/beneficiaries/payout-methods', [BeneficiaryController::class, 'payoutMethods']);
     Route::post('users/{user}/beneficiaries', [BeneficiaryController::class, 'store']);
