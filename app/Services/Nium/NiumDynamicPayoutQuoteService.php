@@ -443,6 +443,13 @@ final class NiumDynamicPayoutQuoteService
         return $this->binding($user, $beneficiary, $wallet, requirePricing: false, refreshCustomerBinding: false);
     }
 
+    /** Explicit navigation/preparation acquisition only; admission and retained readers stay non-refreshing. */
+    public function preparationLocalBinding(User $user, Beneficiary $beneficiary, Balance $wallet, DynamicAcquisitionBudget $budget): array
+    {
+        $budget->check();
+        return $this->binding($user, $beneficiary, $wallet, requirePricing: false, refreshCustomerBinding: true, budget: $budget);
+    }
+
     private function binding(User $user, Beneficiary $beneficiary, Balance $wallet, bool $requirePricing = true,
         bool $refreshCustomerBinding = false, bool $captureFinancialV2 = false,
         ?DynamicFinancialV2BeneficiaryObservation &$capture = null, ?DynamicAcquisitionBudget $budget = null): array

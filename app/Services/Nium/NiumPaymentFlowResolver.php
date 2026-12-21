@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Nium;
 
 use App\Models\{NiumDynamicIntent, User};
-use App\Services\Nium\DynamicConfirmation\{DynamicConfirmationAttemptService, DynamicPayoutEnvironment, DynamicPayoutGate,
+use App\Services\Nium\DynamicConfirmation\{DynamicAcquisitionBudget, DynamicConfirmationAttemptService, DynamicPayoutEnvironment, DynamicPayoutGate,
     DynamicProductionAdmissionMode, DynamicRegisteredAccountEvidence, DynamicVerifiedPaymentApplication};
 use App\Services\Transfers\TransferEligibilityService;
 use App\Services\Wallet\Concurrency\OwnerFirst;
@@ -175,7 +175,9 @@ final class NiumPaymentFlowResolver
             DynamicPayoutGate::assertDispatchEnabled(preparationScope: $scope);
             DynamicPayoutGate::assertSubmissionControls();
             DynamicPayoutGate::assertWalletClear((int) $provider->id, $wallet->external_account_id);
-            $binding = $this->quotes->admissionLocalBinding($owner, $payee, $wallet);
+            // This boundary may acquire registration evidence, never price or financial authority.
+            $budget = DynamicAcquisitionBudget::start();
+            $binding = $this->quotes->preparationLocalBinding($owner, $payee, $wallet, $budget);
             $registered = $this->registration->inspect($payee, $account, $binding);
             if ($registered['reason_codes'] !== []) return $this->unavailable($result, $registered['reason_codes'][0]);
             $options = $this->beneficiaryOptions->options($owner, [
@@ -183,12 +185,25 @@ final class NiumPaymentFlowResolver
                 'payout_method' => $method, 'beneficiary_type' => $payee->beneficiary_type, 'country_code' => $payee->country_code,
             ]);
             if (($options['registration_eligible'] ?? false) !== true) return $this->unavailable($result, 'beneficiary_requirements_unavailable');
+            $budget->check();
+            // Reload after all provider I/O. The original selection and registration
+            // bytes must still match; this final validation must not refresh evidence.
+            $owner = $owner->fresh(['kycProfile', 'profile']);
+            if ($owner === null || $owner->status !== 'active') return $this->unavailable($result, 'payment_selection_changed');
             if ($this->verified->admissionScope($owner, [
                 'beneficiary_id' => $payee->id, 'balance_id' => $wallet->id, 'provider_account_id' => $account->id,
                 'destination_country' => $payee->country_code, 'destination_currency' => $payee->currency, 'payout_rail' => $method,
             ]) !== $scope) return $this->unavailable($result, 'payment_selection_changed');
+            $currentPayee = $owner->beneficiaries()->with('provider')->findOrFail($payee->id);
+            $currentWallet = $owner->balances()->findOrFail($wallet->id);
+            if ($this->quotes->admissionLocalBinding($owner, $currentPayee, $currentWallet) !== $binding) {
+                return $this->unavailable($result, 'payment_selection_changed');
+            }
             if (DynamicPayoutEnvironment::configured()->identity === 'production') DynamicProductionAdmissionMode::current('GENERAL');
+            DynamicPayoutGate::assertDispatchEnabled(preparationScope: $scope);
             DynamicPayoutGate::assertSubmissionControls();
+            DynamicPayoutGate::assertWalletClear((int) $provider->id, $currentWallet->external_account_id);
+            $budget->check();
             // No price or authority is inferred from these registration requirements.
             return [...$result, 'readiness' => 'VERIFIED_QUOTE_REQUIRED', 'next_action' => 'REQUEST_VERIFIED_QUOTE',
                 'contract_version_required' => $method === 'SWIFT' ? DynamicVerifiedPaymentApplication::SWIFT_VERSION : DynamicVerifiedPaymentApplication::VERSION,
