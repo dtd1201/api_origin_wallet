@@ -221,10 +221,8 @@ final class DynamicFinancialExecutionV2Service
         $records = $this->validate($owner, $request, $document, $intent->id);
         $w = $records->wallet;
         $reserved = \Brick\Math\BigDecimal::of($w->reserved_balance);
-        $sum = NiumDynamicReservation::query()->where('balance_id', $w->id)->where('state', 'held')->sum('amount');
-        if (! $reserved->isEqualTo((string) $sum)
-            || ! \Brick\Math\BigDecimal::of($w->ledger_balance)->minus($reserved)->isEqualTo($w->available_balance)
-            || $reserved->isLessThan($intent->total_debit)
+        SharedWalletReservationInvariant::assertConsistent($w);
+        if ($reserved->isLessThan($intent->total_debit)
             || \Brick\Math\BigDecimal::of(DynamicProviderBalance::normalize(
                 $w->raw_data['provider_available_balance'] ?? null))->isLessThan($reserved)) {
             C::refuse('dynamic_v2_wallet_accounting_inconsistent');

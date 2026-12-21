@@ -54,11 +54,8 @@ final class DynamicWalletCommitmentPolicy
             }
             $r = NiumDynamicReservation::query()->useWritePdo()->findOrFail($i->financial_reservation_id);
             $reserved = BigDecimal::of(DynamicReservationLedger::storage((string) $w->reserved_balance));
-            $available = BigDecimal::of(DynamicReservationLedger::storage((string) $w->available_balance));
-            $ledger = BigDecimal::of(DynamicReservationLedger::storage((string) $w->ledger_balance));
-            $held = NiumDynamicReservation::query()->useWritePdo()->where('balance_id', $w->id)->where('state', 'held')->sum('amount');
-            if ($r->state !== 'held' || ! $reserved->isEqualTo((string) $held)
-                || ! $ledger->minus($reserved)->isEqualTo($available) || $reserved->isLessThan($i->total_debit)
+            SharedWalletReservationInvariant::assertConsistent($w);
+            if ($r->state !== 'held' || $reserved->isLessThan($i->total_debit)
                 || DB::table('nium_dynamic_v2_financial_receipts')->where('intent_id', $i->id)->exists()) {
                 C::refuse('dynamic_wallet_has_unresolved_payout');
             }

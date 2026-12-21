@@ -50,6 +50,9 @@ final class DynamicFinancialV2Accounting
                 && ($debit['destination'] === null || C::canonical($debit['destination']) === C::canonical($originalDebit['destination']));
             foreach ($debit['fees'] as $fee) $consistent = $consistent && in_array(C::canonical($fee), C::canonical($originalDebit['fees']), true);
             if (! $consistent) { $this->discrepancy($o, 'dynamic_v2_settled_debit_conflict'); return; }
+            if ($d['credits'] === [] && $o->exception_code === 'dynamic_v2_accounting_write_rolled_back') {
+                return; // An incomplete repeat with no credit cannot resolve the accounting rollback.
+            }
             $debit = $originalDebit;
         }
         $terms = $i->confirmed_terms['financial_authority']['terms'];
@@ -211,10 +214,7 @@ final class DynamicFinancialV2Accounting
     }
     private function books(Balance $w): void
     {
-        if (! BigDecimal::of($w->ledger_balance)->minus($w->reserved_balance)->isEqualTo($w->available_balance)
-            || ! BigDecimal::of($w->reserved_balance)->isEqualTo((string) NiumDynamicReservation::query()->where('balance_id', $w->id)->where('state','held')->sum('amount'))) {
-            C::refuse('dynamic_v2_financial_books_inconsistent');
-        }
+        SharedWalletReservationInvariant::assertConsistent($w);
     }
     private function bookSnapshot(Balance $w): array
     { return ['ledger' => $w->ledger_balance, 'reserved' => $w->reserved_balance, 'available' => $w->available_balance]; }

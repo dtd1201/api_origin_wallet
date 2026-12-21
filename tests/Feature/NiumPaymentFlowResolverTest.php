@@ -13,12 +13,13 @@ use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Support\Bf36DisposablePostgres;
+use Tests\Support\CreatesSharedWalletDynamicGraph;
 use Tests\TestCase;
 
 /** Real admission, registration and transport contracts; synthetic provider GETs only. */
 final class NiumPaymentFlowResolverTest extends TestCase
 {
-    use Bf36DisposablePostgres;
+    use Bf36DisposablePostgres, CreatesSharedWalletDynamicGraph;
 
     private IntegrationProvider $provider;
     private User $owner;
@@ -185,6 +186,54 @@ final class NiumPaymentFlowResolverTest extends TestCase
     }
 
     public static function dynamicRails(): array { return [['LOCAL'], ['SWIFT']]; }
+
+    public static function sharedWalletRecoveryCurrencies(): array
+    { return [['JP', 'JPY'], ['DE', 'EUR'], ['AU', 'AUD']]; }
+
+    #[DataProvider('sharedWalletRecoveryCurrencies')]
+    public function test_recovered_terminal_payment_allows_existing_dynamic_resolution_with_standard_holds(string $country, string $currency): void
+    {
+        $this->wallet->update(['ledger_balance' => '110437', 'available_balance' => '110437',
+            'raw_data' => ['provider_available_balance' => '200000']]);
+        $this->mockRecoveryTransport();
+        $settled = $this->dynamicGraph();
+        $this->reconcileNow($settled);
+        foreach (['51000', '55000', '1000'] as $amount) $this->standardHold($amount);
+        \App\Services\Wallet\Concurrency\OwnerFirst::users([$this->owner->id], function () use ($settled) {
+            \App\Services\Nium\DynamicConfirmation\DynamicPayoutDispatcher::persist(
+                $settled->outbox()->firstOrFail()->forceFill(['exception_code' => 'dynamic_v2_accounting_write_rolled_back']));
+        });
+        $payee = $this->payee($country, $currency, 'LOCAL');
+        $this->resolution($payee)->assertOk()->assertJsonPath('readiness', 'UNAVAILABLE')
+            ->assertJsonPath('reason_codes', ['dynamic_wallet_has_unresolved_payout']);
+        $this->reconcileNow($settled);
+        $this->assertNull($settled->outbox()->firstOrFail()->exception_code);
+        // Return the selected corridor once; unrelated fixture beneficiaries must
+        // not manufacture duplicate provider capability rows for this assertion.
+        Http::fake(function ($request) use ($country, $currency) {
+            $this->assertSame('GET', $request->method());
+            $this->assertSame(0, DB::transactionLevel());
+            if (str_contains($request->url(), '/api/v1/') && str_contains($request->url(), '/supportedCorridors')) {
+                return Http::response(['data' => [['destination_country' => [$country], 'destination_currency' => $currency,
+                    'payout_method' => 'LOCAL', 'routing_code_type' => 'SWIFT']]]);
+            }
+            if (str_contains($request->url(), '/api/v3/') && str_contains($request->url(), '/supportedCorridors')) {
+                return Http::response(['content' => [['destinationCountry' => $country, 'destinationCurrency' => $currency,
+                    'payoutMethod' => 'LOCAL', 'beneficiaryAccountType' => $request['beneficiaryAccountType'], 'customerType' => $request['customerType'],
+                    'customerCountry' => 'HK', 'routingCodeType' => ['SWIFT']]], 'number' => 0, 'totalPages' => 1, 'totalElements' => 1]);
+            }
+            if (str_contains($request->url(), '/validationSchemas')) return Http::response(['fields' => [
+                ['fieldName' => 'beneficiaryName', 'required' => true, 'type' => 'string'],
+                ['fieldName' => 'beneficiaryAccountNumber', 'required' => true, 'type' => 'string'],
+            ]]);
+            throw new RuntimeException('Unexpected provider request in shared-wallet resolution regression.');
+        });
+        $this->resolution($payee)->assertOk()->assertJsonPath('pipeline', 'DYNAMIC_VERIFIED')
+            ->assertJsonPath('readiness', 'VERIFIED_QUOTE_REQUIRED')->assertJsonPath('payment_authorized', false)
+            ->assertJsonPath('verified_quote_required', true);
+        $this->assertSame('107000.00000000', $this->wallet->fresh()->reserved_balance);
+        $this->assertSame(1, DB::table('nium_dynamic_v2_financial_receipts')->where('intent_id', $settled->id)->count());
+    }
 
     #[DataProvider('dynamicRails')]
     public function test_non_usd_uses_verified_protocol_without_issuing_authority(string $rail): void

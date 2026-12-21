@@ -192,8 +192,11 @@ final class DynamicFinancialExecutionV2Executor
             }
             $fields = ['reconciliation_token' => null, 'reconciliation_claimed_at' => null, 'reconciled_at' => now(),
                 'next_reconciliation_at' => now()->addSeconds(DynamicPayoutDispatcher::recoveryDelay()),
-                'exception_code' => $current->state === 'exception'
-                    ? ($current->exception_code ?? ($result['reason'] ?? null)) : ($result['reason'] ?? null),
+                // Only validated accounting may clear a financial-write rollback.
+                // A correlated status-only GET cannot resolve missing financial evidence.
+                'exception_code' => $current->exception_code === 'dynamic_v2_accounting_write_rolled_back'
+                    ? $current->exception_code : ($current->state === 'exception'
+                    ? ($current->exception_code ?? ($result['reason'] ?? null)) : ($result['reason'] ?? null)),
                 'financial_evidence' => [
                     'kind' => 'GET', 'result' => $result, 'request_sha256' => $current->request_sha256,
                     'operation_key' => $current->operation_key, 'settlement_authorized' => false]];

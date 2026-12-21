@@ -410,18 +410,68 @@ class LedgerService
      */
     private function assertHoldIdentity(Transfer $transfer, Collection $entries, bool $reservation = false): array
     {
-        $hold = $entries->get('hold');
-        if ($hold === null) {
-            throw new RuntimeException('An own hold journal is required for this transfer.');
-        }
-        $wallet = (array) ($transfer->raw_data['wallet'] ?? []);
-        $amount = $this->positiveAmount($transfer);
-        if ((string) ($wallet['balance_id'] ?? '') !== (string) $hold->balance_id
-            || ($wallet['hold_reference'] ?? null) !== $hold->reference
-            || $this->decimal($wallet['held_amount'] ?? null) !== $amount) {
-            throw new RuntimeException('Transfer wallet receipt does not match its frozen hold.');
-        }
+        $this->assertReservationReceiptIdentity($transfer, $entries);
         $balance = $this->lockTransferBalance($transfer, $reservation);
+        $this->assertReservationJournalIdentity($transfer, $entries, $balance);
+
+        return [$balance, $this->positiveAmount($transfer)];
+    }
+
+    /** Read existing obligations under the owner's root; never reserves, settles or releases funds. */
+    public function outstandingReservationAmount(Transfer $transfer, Balance $balance): string
+    {
+        OwnerFirst::current([$balance->user_id]);
+        if ((string) $transfer->user_id !== (string) $balance->user_id
+            || (string) $transfer->provider_id !== (string) $balance->provider_id
+            || strtoupper((string) $transfer->source_currency) !== $balance->currency) {
+            throw new RuntimeException('Transfer reservation wallet ownership is inconsistent.');
+        }
+        $entries = $this->lifecycleEntries($transfer);
+        if ($entries->isEmpty()) {
+            $this->assertNoMissingHold($transfer);
+            return '0.00000000';
+        }
+        $this->assertReservationJournalIdentity($transfer, $entries, $balance);
+        // Match the frozen wallet selection used by lockTransferBalance, without
+        // taking account/provider/transfer locks after the caller's wallet lock.
+        // All supported mutations already serialize on this authenticated owner root.
+        if (NiumTransferReviewService::applies($transfer)) {
+            $account = $transfer->user->providerAccounts()->useWritePdo()
+                ->where('provider_id', $transfer->provider_id)->firstOrFail();
+            $wallet = $transfer->fxQuote?->raw_data['provider_context']['wallet'] ?? $account->external_account_id;
+            if ($wallet !== $balance->external_account_id) {
+                throw new RuntimeException('Transfer reservation provider wallet is inconsistent.');
+            }
+        }
+        foreach (['debit' => 'settled_amount', 'release' => 'released_amount'] as $event => $amountKey) {
+            $receipt = (array) ($transfer->raw_data['wallet'] ?? []);
+            if (! $entries->has($event) && (array_key_exists($event.'_reference', $receipt) || array_key_exists($amountKey, $receipt))) {
+                throw new RuntimeException('Transfer closure receipt has no matching journal.');
+            }
+        }
+        foreach (['debit' => 'settled_amount', 'release' => 'released_amount'] as $event => $amountKey) {
+            if ($entries->has($event)) {
+                if (($event === 'release' && $transfer->status === 'completed')
+                    || ($event === 'debit' && in_array($transfer->status, ['failed', 'cancelled', 'rejected'], true))) {
+                    throw new RuntimeException('Transfer terminal status contradicts its financial closure.');
+                }
+                $receipt = (array) ($transfer->raw_data['wallet'] ?? []);
+                if (($receipt[$event.'_reference'] ?? null) !== $entries->get($event)->reference
+                    || $this->decimal($receipt[$amountKey] ?? null) !== $this->positiveAmount($transfer)) {
+                    throw new RuntimeException('Transfer closure receipt does not match its journal.');
+                }
+                return '0.00000000';
+            }
+        }
+        if (in_array($transfer->status, ['completed', 'failed', 'cancelled', 'rejected'], true)) {
+            throw new RuntimeException('Terminal transfer has an unclosed hold.');
+        }
+        return $this->positiveAmount($transfer);
+    }
+
+    private function assertReservationJournalIdentity(Transfer $transfer, Collection $entries, Balance $balance): void
+    {
+        $amount = $this->assertReservationReceiptIdentity($transfer, $entries);
         $this->assertBooks($balance);
         foreach ($entries as $event => $entry) {
             $expected = $event === 'release' ? $amount : $this->negative($amount);
@@ -435,8 +485,22 @@ class LedgerService
                 throw new RuntimeException('Transfer financial identity or amount does not match its frozen journal.');
             }
         }
+    }
 
-        return [$balance, $amount];
+    private function assertReservationReceiptIdentity(Transfer $transfer, Collection $entries): string
+    {
+        $hold = $entries->get('hold');
+        if ($hold === null) {
+            throw new RuntimeException('An own hold journal is required for this transfer.');
+        }
+        $wallet = (array) ($transfer->raw_data['wallet'] ?? []);
+        $amount = $this->positiveAmount($transfer);
+        if ((string) ($wallet['balance_id'] ?? '') !== (string) $hold->balance_id
+            || ($wallet['hold_reference'] ?? null) !== $hold->reference
+            || $this->decimal($wallet['held_amount'] ?? null) !== $amount) {
+            throw new RuntimeException('Transfer wallet receipt does not match its frozen hold.');
+        }
+        return $amount;
     }
 
     private function positiveAmount(Transfer $transfer): string
