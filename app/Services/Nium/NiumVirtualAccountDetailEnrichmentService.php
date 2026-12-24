@@ -152,14 +152,7 @@ class NiumVirtualAccountDetailEnrichmentService
             $delay = max($delay, $exception->delay);
             $result = 'read_retryable';
             if ($exception->rateKey !== null) {
-                DB::transaction(function () use ($exception): void {
-                    $row = DB::table('nium_va_detail_rate_limits')->where('target_key', $exception->rateKey)->lockForUpdate()->first();
-                    $until = now()->addSeconds($exception->delay);
-                    if ($row !== null && ($row->blocked_until === null
-                        || Carbon::parse($row->blocked_until)->lessThan($until))) {
-                        DB::table('nium_va_detail_rate_limits')->where('target_key', $exception->rateKey)->update(['blocked_until' => $until]);
-                    }
-                });
+                $this->blockReadBudget($exception->rateKey, $exception->delay);
             }
         } catch (Throwable) {
             // No exception message, response, bank facts or credentials enter job logs.
@@ -200,29 +193,56 @@ class NiumVirtualAccountDetailEnrichmentService
     {
         $delay = DB::transaction(function () use ($task, $target): int {
             $this->assertClaim($task);
-            $key = hash('sha256', $target['provider_origin'].'|'.$target['client_id']);
-            DB::table('nium_va_detail_rate_limits')->insertOrIgnore([
-                'target_key' => $key, 'window_started_at' => now(), 'requests' => 0,
-            ]);
-            $row = DB::table('nium_va_detail_rate_limits')->where('target_key', $key)->lockForUpdate()->first();
-            $start = Carbon::parse($row->window_started_at);
-            $blocked = $row->blocked_until === null ? null : Carbon::parse($row->blocked_until);
-            if ($blocked?->isFuture()) {
-                return max(1, $blocked->getTimestamp() - now()->getTimestamp());
-            }
-            $requests = $start->copy()->addMinute()->isFuture() ? $row->requests : 0;
-            if ($requests >= max(1, (int) config('nium_va_enrichment.requests_per_minute', 30))) {
-                return max(1, $start->addMinute()->getTimestamp() - now()->getTimestamp());
-            }
-            DB::table('nium_va_detail_rate_limits')->where('target_key', $key)->update([
-                'window_started_at' => $requests === 0 ? now() : $row->window_started_at, 'requests' => $requests + 1,
-            ]);
 
-            return 0;
+            return $this->takeReadBudget($target['provider_origin'], $target['client_id']);
         });
         if ($delay > 0) {
             throw new NiumVirtualAccountDetailRetry($delay);
         }
+    }
+
+    /** Shared GET budget only: never creates/enqueues an enrichment or assignment task. */
+    public function reserveReadBudget(string $origin, string $client): int
+    {
+        return DB::transaction(fn (): int => $this->takeReadBudget($origin, $client));
+    }
+
+    public function blockReadBudget(string $key, int $seconds): void
+    {
+        DB::transaction(function () use ($key, $seconds): void {
+            DB::table('nium_va_detail_rate_limits')->insertOrIgnore([
+                'target_key' => $key, 'window_started_at' => now(), 'requests' => 0,
+            ]);
+            $row = DB::table('nium_va_detail_rate_limits')->where('target_key', $key)->lockForUpdate()->first();
+            $until = now()->addSeconds($seconds);
+            if ($row->blocked_until === null || Carbon::parse($row->blocked_until)->lessThan($until)) {
+                DB::table('nium_va_detail_rate_limits')->where('target_key', $key)->update(['blocked_until' => $until]);
+            }
+        });
+    }
+
+    /** Caller holds a short transaction; the original enrolled task guard stays in permitGet. */
+    private function takeReadBudget(string $origin, string $client): int
+    {
+        $key = hash('sha256', $origin.'|'.$client);
+        DB::table('nium_va_detail_rate_limits')->insertOrIgnore([
+            'target_key' => $key, 'window_started_at' => now(), 'requests' => 0,
+        ]);
+        $row = DB::table('nium_va_detail_rate_limits')->where('target_key', $key)->lockForUpdate()->first();
+        $start = Carbon::parse($row->window_started_at);
+        $blocked = $row->blocked_until === null ? null : Carbon::parse($row->blocked_until);
+        if ($blocked?->isFuture()) {
+            return max(1, $blocked->getTimestamp() - now()->getTimestamp());
+        }
+        $requests = $start->copy()->addMinute()->isFuture() ? $row->requests : 0;
+        if ($requests >= max(1, (int) config('nium_va_enrichment.requests_per_minute', 30))) {
+            return max(1, $start->addMinute()->getTimestamp() - now()->getTimestamp());
+        }
+        DB::table('nium_va_detail_rate_limits')->where('target_key', $key)->update([
+            'window_started_at' => $requests === 0 ? now() : $row->window_started_at, 'requests' => $requests + 1,
+        ]);
+
+        return 0;
     }
 
     private function complete(?NiumVirtualAccountDetail $detail): bool

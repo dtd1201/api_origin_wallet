@@ -30,7 +30,6 @@ use App\Services\Nium\DynamicConfirmation\DynamicReservationLedger;
 use App\Services\Nium\DynamicConfirmation\DynamicProviderBalance;
 use App\Services\Nium\DynamicConfirmation\DynamicPayoutWalletSnapshot;
 use App\Services\Nium\DynamicConfirmation\ExactProviderJson;
-use Brick\Math\BigDecimal;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
@@ -64,6 +63,9 @@ final class NiumDynamicPayoutQuoteService
             $details = $this->registeredAccount->bindingObservation($beneficiary, $this->accounts->assertEligibleForWallet($user, $wallet), $binding);
             if ($details !== null) $budget = $budget->boundedBy(new \DateTimeImmutable($details['expires_at']));
         }
+        $catalogue = $this->corridors->listing($user, $beneficiary, $binding,
+            fn () => $this->eligibility->assertDiscoveryScope($binding, $user, $beneficiary), $budget);
+        if ($catalogue['status'] !== 'LISTED') throw new RuntimeException('dynamic_client_corridor_not_listed');
         $listing = $this->eligibility->discover($user, $beneficiary, $binding, $budget);
         if ($listing['status'] !== 'LISTED') {
             throw new RuntimeException('dynamic_customer_corridor_not_permitted');
@@ -88,11 +90,11 @@ final class NiumDynamicPayoutQuoteService
             || ! DynamicTransferConfirmationService::permitsRfi($account) || $account->reconciliation_status !== 'reconciled') {
             throw new RuntimeException('dynamic_quote_local_eligibility_changed');
         }
-        $binding = ['version' => 'nium-dynamic-discovery-v1', 'owner' => (string) $user->id,
+        $binding = ['version' => 'nium-dynamic-discovery-v2', ...DynamicReceivingAccountBinding::countries($beneficiary), 'owner' => (string) $user->id,
             'provider_account_id' => $account->id, 'balance_id' => $wallet->id, 'beneficiary_id' => $beneficiary->id,
             'base_url' => DynamicPayoutEnvironment::configured()->origin, 'client' => $this->nium->clientId(),
             'customer' => $account->external_customer_id, 'wallet' => $wallet->external_account_id,
-            'destination_country' => $beneficiary->country_code, 'destination_currency' => $beneficiary->currency,
+            'destination_country' => $beneficiary->destinationCountry(), 'destination_currency' => $beneficiary->currency,
             'payout_method' => $beneficiary->payout_method,
             'customer_verified_at' => $account->customer_id_verified_at->toISOString(),
             'wallet_verified_at' => $account->wallet_id_verified_at->toISOString()];
@@ -175,6 +177,10 @@ final class NiumDynamicPayoutQuoteService
                 return $this->binding($user, $beneficiary, $wallet,
                     requirePricing: false, captureFinancialV2: true, capture: $observation, budget: $budget);
             });
+            $catalogue = $observation->withinCredentialScope(fn () => $this->corridors->listing($user, $beneficiary, $binding,
+                fn () => $this->eligibility->assertDiscoveryScope($binding, $user, $beneficiary), $budget));
+            if ($catalogue['status'] !== 'LISTED') throw new RuntimeException('dynamic_client_corridor_not_listed');
+            $budget = $budget->boundedBy(new \DateTimeImmutable($catalogue['expires_at']));
             $registration = $observation->registration();
             if (($details = $observation->details()) !== null) $budget = $budget->boundedBy(new \DateTimeImmutable($details['expires_at']));
             $listing = EvidenceDiagnostics::stage('corridors', fn () => $observation->withinCredentialScope(
@@ -264,7 +270,7 @@ final class NiumDynamicPayoutQuoteService
         // are separate contracts and cannot prohibit a non-settling rate reference.
         $listing = $this->eligibility->discover($user, $beneficiary, $binding, $budget);
         if (! is_string($registration['legal_entity'] ?? null)) throw new RuntimeException('dynamic_quote_registration_evidence_unavailable');
-        DynamicPayoutEligibility::select(['data' => $listing['matches']], $beneficiary->country_code,
+        DynamicPayoutEligibility::select(['data' => $listing['matches']], $beneficiary->destinationCountry(),
             $beneficiary->currency, $registration['legal_entity'], $beneficiary->payout_method);
         $request = new \App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutQuoteRequest(
             $binding['customer'], 'USD', $beneficiary->currency, $mode, $amount->value);
@@ -322,7 +328,8 @@ final class NiumDynamicPayoutQuoteService
         ?NiumDynamicIntent $consumingIntent = null): void
     {
         $this->quotePath($stored->binding['base_url']);
-        $binding = $this->binding($user, $beneficiary, $wallet);
+        $binding = $this->binding($user, $beneficiary, $wallet,
+            withCountries: isset($stored->binding['country_binding_version']));
         $original = $stored->binding;
         unset($original['amount_mode'], $original['entered_amount']);
         ksort($original, SORT_STRING);
@@ -376,7 +383,8 @@ final class NiumDynamicPayoutQuoteService
     {
         if (! isset($stored->binding['beneficiary_customer_binding_sha256'])) return;
         $this->outsideTransaction();
-        $current = $this->binding($user, $beneficiary, $wallet, refreshCustomerBinding: true);
+        $current = $this->binding($user, $beneficiary, $wallet, refreshCustomerBinding: true,
+            withCountries: isset($stored->binding['country_binding_version']));
         $original = $stored->binding;
         unset($original['amount_mode'], $original['entered_amount']);
         ksort($original, SORT_STRING);
@@ -422,7 +430,8 @@ final class NiumDynamicPayoutQuoteService
     private function parsed(NiumDynamicPayoutQuote $stored): array
     {
         $b = $stored->binding;
-        if (($b['version'] ?? null) !== 'nium-dynamic-reference-quote-v3') {
+        if (($b['version'] ?? null) !== (\App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($b) === []
+            ? 'nium-dynamic-reference-quote-v3' : 'nium-dynamic-reference-quote-v4')) {
             throw new RuntimeException('dynamic_quote_binding_changed');
         }
         $this->quotePath($b['base_url']);
@@ -438,9 +447,10 @@ final class NiumDynamicPayoutQuoteService
         return $quote;
     }
 
-    public function admissionLocalBinding(User $user, Beneficiary $beneficiary, Balance $wallet): array
+    public function admissionLocalBinding(User $user, Beneficiary $beneficiary, Balance $wallet, ?array $retainedScope = null): array
     {
-        return $this->binding($user, $beneficiary, $wallet, requirePricing: false, refreshCustomerBinding: false);
+        return $this->binding($user, $beneficiary, $wallet, requirePricing: false, refreshCustomerBinding: false,
+            withCountries: $retainedScope === null || \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($retainedScope) !== []);
     }
 
     /** Explicit navigation/preparation acquisition only; admission and retained readers stay non-refreshing. */
@@ -452,8 +462,12 @@ final class NiumDynamicPayoutQuoteService
 
     private function binding(User $user, Beneficiary $beneficiary, Balance $wallet, bool $requirePricing = true,
         bool $refreshCustomerBinding = false, bool $captureFinancialV2 = false,
-        ?DynamicFinancialV2BeneficiaryObservation &$capture = null, ?DynamicAcquisitionBudget $budget = null): array
+        ?DynamicFinancialV2BeneficiaryObservation &$capture = null, ?DynamicAcquisitionBudget $budget = null, bool $withCountries = true): array
     {
+        // Only retained legacy scope may select the old single-country binding.
+        if (! $withCountries && $beneficiary->destinationCountry() !== $beneficiary->country_code) {
+            throw new RuntimeException('dynamic_financial_terms_changed');
+        }
         if (config('nium_dynamic_quotes.quote_contract_enabled', false) !== true
             || ! (bool) config('services.nium.payout_fx_enabled', false)) {
             throw new RuntimeException('dynamic_provider_quote_disabled');
@@ -469,6 +483,7 @@ final class NiumDynamicPayoutQuoteService
             || ! in_array($beneficiary->beneficiary_type, ['individual', 'business'], true)
             || preg_match('/^[A-Z][A-Z0-9_]*$/D', (string) $beneficiary->payout_method) !== 1
             || preg_match('/^[A-Z]{2}$/D', (string) $beneficiary->country_code) !== 1
+            || preg_match('/^[A-Z]{2}$/D', (string) $beneficiary->destinationCountry()) !== 1
             || preg_match('/^[A-Z]{3}$/D', (string) $beneficiary->currency) !== 1
             || $wallet->currency !== 'USD' || $wallet->external_account_id !== $account->external_account_id
             || ! DynamicAccountEligibility::permitsAuxiliaryObservations($account->compliance_status, $account->odd_status)
@@ -499,19 +514,22 @@ final class NiumDynamicPayoutQuoteService
         $registeredRequest = ExactProviderJson::decode($exchange->raw_request_body);
         $registeredResponse = ExactProviderJson::decode($exchange->raw_response_body);
         if (($registeredRequest['payoutMethod'] ?? null) !== $beneficiary->payout_method
-            || ($registeredRequest['destinationCountry'] ?? null) !== $beneficiary->country_code
+            || ($registeredRequest['destinationCountry'] ?? null) !== $beneficiary->destinationCountry()
+            || ($registeredRequest['beneficiaryCountryCode'] ?? null) !== $beneficiary->country_code
             || ($registeredRequest['destinationCurrency'] ?? null) !== $beneficiary->currency
             || ($registeredResponse['beneficiaryHashId'] ?? $registeredResponse['data']['beneficiaryHashId'] ?? null)
                 !== $beneficiary->external_beneficiary_id) {
             throw new RuntimeException('dynamic_quote_registration_evidence_unavailable');
         }
 
-        $binding = ['version' => 'nium-dynamic-reference-quote-v3', 'owner' => (string) $user->id,
+        $binding = ['version' => $withCountries ? 'nium-dynamic-reference-quote-v4' : 'nium-dynamic-reference-quote-v3',
+            ...($withCountries ? DynamicReceivingAccountBinding::countries($beneficiary) : []), 'owner' => (string) $user->id,
             'provider_account_id' => $account->id, 'customer' => $account->external_customer_id,
             'wallet' => $wallet->external_account_id, 'balance_id' => $wallet->id,
             'beneficiary_id' => $beneficiary->id, 'destination_currency' => $beneficiary->currency,
-            'destination_country' => $beneficiary->country_code, 'payout_method' => $beneficiary->payout_method,
-            'current_receiving_record_sha256' => DynamicReceivingAccountBinding::fingerprint($beneficiary),
+            'destination_country' => $beneficiary->destinationCountry(), 'payout_method' => $beneficiary->payout_method,
+            'current_receiving_record_sha256' => $withCountries ? DynamicReceivingAccountBinding::fingerprintWithCountries($beneficiary)
+                : DynamicReceivingAccountBinding::fingerprint($beneficiary),
             'registration_log_id' => $evidence->apiRequestLogId, 'base_url' => $base, 'client' => $this->nium->clientId(),
             'registration_request_sha256' => $exchange->request_body_sha256,
             'registration_response_sha256' => $exchange->response_body_sha256,
@@ -583,13 +601,11 @@ final class NiumDynamicPayoutQuoteService
 
     private function assertFunds(Balance $wallet, string $debit): void
     {
-        $providerAvailable = DynamicProviderBalance::normalize($wallet->raw_data['provider_available_balance'] ?? null,
+        DynamicProviderBalance::normalize($wallet->raw_data['provider_available_balance'] ?? null,
             'dynamic_quote_wallet_balance_unavailable');
-        $ceiling = BigDecimal::of($providerAvailable)
-            ->minus(DynamicReservationLedger::storage($wallet->reserved_balance));
-        if ($ceiling->isLessThan($debit) || BigDecimal::of($wallet->available_balance)->isLessThan($debit)) {
-            throw new RuntimeException('dynamic_insufficient_available_funds');
-        }
+        OwnerFirst::users([$wallet->user_id], function () use ($wallet, $debit): void {
+            app(DynamicReservationLedger::class)->assertAvailableForReservation($wallet, $debit);
+        });
     }
 
     private function outsideTransaction(): void

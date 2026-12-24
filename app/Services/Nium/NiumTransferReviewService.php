@@ -3,6 +3,7 @@
 namespace App\Services\Nium;
 
 use App\Services\Wallet\Concurrency\OwnerFirst;
+use App\Services\Nium\DynamicConfirmation\SharedWalletFundsPolicy;
 use App\Models\Balance;
 use App\Models\FxQuote;
 use App\Models\Transfer;
@@ -124,6 +125,15 @@ class NiumTransferReviewService
             || bccomp((string) ($transfer->raw_data['wallet']['held_amount'] ?? '0'), (string) $transfer->source_amount, 8) !== 0) {
             throw new RuntimeException('An unreleased ledger reservation in the bound USD source wallet is required before dispatch.');
         }
+        // The submission claim calls this under OwnerFirst after preparation I/O.
+        // Recheck the exact journal, current inventory and provider ceiling here;
+        // an earlier Review/refresh must not authorize changed peer obligations.
+        if (! $this->fresh($balance)) {
+            throw new RuntimeException('A fresh balance for the bound NIUM USD source wallet is required before dispatch.');
+        }
+        SharedWalletFundsPolicy::assertReserved($balance, (string) $transfer->source_amount,
+            'transfer', (string) $transfer->id,
+            refusal: 'Insufficient available USD source-wallet balance for this payment.');
     }
 
     public function ensureFreshBalance(Transfer $transfer): void
@@ -141,17 +151,21 @@ class NiumTransferReviewService
         if (! $this->fresh($balance)) {
             throw new RuntimeException('A fresh balance for the bound NIUM USD source wallet is required. Automatic synchronization did not provide one.');
         }
-        // Conservative coverage: provider balance snapshots can precede local holds.
-        $available = (string) $balance->available_balance;
-        if (isset($balance->raw_data['provider_available_balance'])) {
-            $providerAvailable = bcsub((string) $balance->raw_data['provider_available_balance'], (string) $balance->reserved_balance, 8);
-            if (bccomp($providerAvailable, $available, 8) < 0) {
-                $available = $providerAvailable;
-            }
-        }
         $alreadyHeld = $transfer->raw_data['wallet']['held_amount'] ?? '0';
-        if (bccomp(bcadd($available, (string) $alreadyHeld, 8), (string) $transfer->source_amount, 8) < 0) {
-            throw new RuntimeException('Insufficient available USD source-wallet balance for this payment.');
+        $refusal = 'Insufficient available USD source-wallet balance for this payment.';
+        if (bccomp((string) $alreadyHeld, '0', 8) > 0) {
+            // Existing execution funding is distinct from a new reservation.
+            // Validate the journal instead of adding a caller/stored held amount to a clamped ceiling.
+            OwnerFirst::transfer($transfer, function () use ($transfer, $context, $refusal): void {
+                $hold = app(\App\Services\Wallet\LedgerService::class)->assertTransferReserved($transfer, $context['wallet']);
+                $bound = Balance::query()->lockForUpdate()->findOrFail($hold->balance_id);
+                SharedWalletFundsPolicy::assertReserved($bound, (string) $transfer->source_amount,
+                    'transfer', (string) $transfer->id,
+                    requireProvider: false, refusal: $refusal);
+            });
+        } else {
+            SharedWalletFundsPolicy::assertNew($balance, (string) $transfer->source_amount,
+                requireProvider: false, refusal: $refusal);
         }
     }
 

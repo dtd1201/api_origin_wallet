@@ -50,6 +50,7 @@ final readonly class DynamicPayoutWireClaim
         }
         if ($begin) {
             $this->dispatcher->beginWire($this->outboxId, $this->token);
+            SharedWalletWireCapacity::assertStarted((int) $intent->provider_id, $intent->source_wallet);
         }
     }
 }

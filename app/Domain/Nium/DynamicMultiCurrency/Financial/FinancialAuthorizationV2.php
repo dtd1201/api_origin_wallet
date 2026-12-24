@@ -31,7 +31,8 @@ final readonly class FinancialAuthorizationV2
         $scope = $candidate['scope'];
         self::keys($scope, ['owner_id', 'provider_id', 'provider_account_id', 'balance_id', 'beneficiary_id',
             'provider_origin', 'environment', 'client', 'customer', 'wallet', 'receiving_account_id',
-            'receiving_account_sha256', 'source_currency', 'destination_country', 'destination_currency', 'payout_rail']);
+            'receiving_account_sha256', 'source_currency', 'destination_country', 'destination_currency', 'payout_rail',
+            ...array_keys(FinancialAuthorityV2Contract::countryBinding($scope))]);
         foreach (['owner_id', 'provider_id', 'provider_account_id', 'balance_id', 'beneficiary_id'] as $key) {
             if (! is_int($scope[$key]) || $scope[$key] < 1) self::invalid();
         }
@@ -203,6 +204,9 @@ final readonly class FinancialAuthorizationV2
         $this->assertUnchanged($this->fingerprint(), $at);
         $scope = $this->terms['scope'];
         $context->assertUsable((string) $scope['owner_id'], $at);
+        if (FinancialAuthorityV2Contract::countryBinding($scope) !== FinancialAuthorityV2Contract::canonical($context->countryBinding)) {
+            throw new \RuntimeException('dynamic_financial_terms_changed');
+        }
         $c = $context->corridor;
         foreach (['provider_id' => $context->providerId, 'provider_account_id' => $context->providerAccountId,
             'beneficiary_id' => $context->beneficiaryId, 'owner_id' => $context->beneficiary->scope->ownerUserId] as $key => $value) {

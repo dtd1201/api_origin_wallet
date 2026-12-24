@@ -66,7 +66,8 @@ final class NiumDynamicFeeEvidenceService
         }
 
         $observation = [...(new DynamicFeeObservation)->project($response->body(), 'V2', [
-            'source_currency' => 'USD', 'destination_country' => $beneficiary->country_code,
+            'source_currency' => 'USD', ...\App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($binding),
+            'destination_country' => $binding['destination_country'],
             'destination_currency' => $beneficiary->currency, 'payout_method' => $beneficiary->payout_method,
         ]),
             'scope_sha256' => hash('sha256', json_encode($binding, JSON_THROW_ON_ERROR)),
@@ -119,7 +120,7 @@ final class NiumDynamicFeeEvidenceService
         return 'nium:dynamic:candidate-fee-observation:v1:'.hash('sha256', json_encode([
             $binding['base_url'], $binding['client'], $binding['customer'], $binding['wallet'],
             (string) $binding['owner'], (int) $binding['provider_account_id'], (int) $binding['balance_id'],
-            (int) $beneficiary->id, DynamicReceivingAccountBinding::fingerprint($beneficiary),
+            (int) $beneficiary->id, DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $binding),
         ], JSON_THROW_ON_ERROR));
     }
 }

@@ -116,7 +116,7 @@ TRANSFER_ALLOWED_PROVIDER_ACCOUNT_STATUSES=active
 
 1. Deploy code.
 2. Run `php artisan migrate --force`.
-3. Clear and warm config: `php artisan config:clear && php artisan config:cache`.
+3. Prepare configuration in an isolated candidate using the [encrypted deployment workflow](encrypted-environment-deployment.md) for an encrypted installation. The former active `config:clear`/rebuild sequence is obsolete and requires an approved configuration recovery procedure; never run active-release Composer.
 4. Confirm the Nium provider row exists and is active.
 5. Configure the Nium sandbox base URL, API key, client hash ID, and two static partner keys.
 6. Run `php artisan nium:smoke-test --compliance-callback`; copy the two URLs printed by the command into the Nium setup sheet. Add `--live` only when the authenticated Get Client request is intended.

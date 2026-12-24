@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Nium\DynamicConfirmation;
 
 use App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract as C;
-use App\Models\{LedgerEntry, NiumDynamicIntent, NiumDynamicPayoutOutbox, NiumDynamicReservation, User};
+use App\Models\{Balance, LedgerEntry, NiumDynamicIntent, NiumDynamicPayoutOutbox, NiumDynamicReservation, User};
 use App\Services\Wallet\Concurrency\OwnerFirst;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -23,6 +23,19 @@ final class DynamicFinancialExecutionV2Executor
     {
         OwnerFirst::outside();
         $this->gateForOutbox($id);
+        $outbox = NiumDynamicPayoutOutbox::query()->findOrFail($id);
+        if (! in_array($outbox->state, ['held', 'eligible'], true) || $outbox->attempts !== 0) return;
+        $intent = NiumDynamicIntent::query()->findOrFail($outbox->intent_id);
+        try {
+            app(SharedWalletWireCapacity::class)->run(Balance::query()->findOrFail($intent->balance_id), $intent->id,
+                fn () => $this->dispatchWithCapacity($id, $dispatcher));
+        } catch (\RuntimeException $e) {
+            if ($e->getMessage() !== 'dynamic_wallet_has_unresolved_payout') throw $e;
+        }
+    }
+
+    private function dispatchWithCapacity(string $id, DynamicPayoutDispatcher $dispatcher): void
+    {
         try { $claimed = $this->claim($id); }
         catch (Throwable $e) {
             // Serialize refusal with any concurrent claim. Only an unclaimed intent may be refused here.
@@ -124,6 +137,9 @@ final class DynamicFinancialExecutionV2Executor
             if ($o->request_json !== $json || $o->request_sha256 !== hash('sha256', $json)) {
                 C::refuse('dynamic_payout_request_changed');
             }
+            $wallet = Balance::query()->lockForUpdate()->findOrFail($i->balance_id);
+            SharedWalletWireCapacity::consume($wallet, (string) $i->total_debit,
+                'nium_dynamic_reservation', $i->financial_reservation_id);
             // Durable authorization precedes the only HTTP attempt. A crash here consumes that authorization.
             DynamicPayoutDispatcher::persist($o->forceFill(['attempts' => 1, 'submission_started_at' => now(),
                 'next_reconciliation_at' => now()->addSeconds(120)]));

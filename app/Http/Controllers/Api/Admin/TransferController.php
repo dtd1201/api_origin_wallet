@@ -76,6 +76,11 @@ class TransferController extends Controller
             && strtoupper((string) $validated['target_currency']) === 'SGD', 422,
             'SGD LOCAL requires the standard authenticated customer Review and Submit workflow.');
 
+        abort_if(strtolower((string) IntegrationProvider::query()->findOrFail($validated['provider_id'])->code) === 'nium'
+            && config('nium_standard_usd_swift.population_enabled') === true
+            && strtoupper((string) $validated['target_currency']) === 'USD', 422,
+            'Standard USD SWIFT requires the authenticated customer payment workflow and sealed admission.');
+
         $transfer = OwnerFirst::users([$validated['user_id']], fn () => Transfer::create($validated));
 
         return response()->json((new TransferDetailResource($transfer))->resolve($request), 201);

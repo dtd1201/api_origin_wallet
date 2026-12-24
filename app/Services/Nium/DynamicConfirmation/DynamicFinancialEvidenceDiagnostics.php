@@ -66,10 +66,12 @@ final class DynamicFinancialEvidenceDiagnostics
     private const STAGES = ['beneficiary', 'corridors', 'fees', 'quote', 'options', 'validation', 'wallet', 'retained',
         'dynamic_beneficiary_binding_schema', 'dynamic_beneficiary_details', 'dynamic_customer_corridor_listing',
         'dynamic_customer_corridors', 'dynamic_client_corridor_listing', 'dynamic_payout_schema',
-        'dynamic_fee_configuration_observation', 'dynamic_wallet_availability', 'amount_contract', 'authority'];
+        'dynamic_fee_configuration_observation', 'dynamic_wallet_availability', 'amount_contract', 'authority', 'funds'];
     private const CATEGORIES = ['acquired', 'unavailable', 'cache_miss', 'expired', 'concurrent_refresh',
         'refresh_wait_exhausted', 'negative_cache', 'upstream_429', 'upstream_5xx', 'retry_exhausted',
-        'acquisition_deadline', 'scope_mutation', 'credential_mutation', 'integrity', 'cache_persistence_failure'];
+        'acquisition_deadline', 'scope_mutation', 'credential_mutation', 'integrity', 'cache_persistence_failure',
+        'insufficient_local_funds', 'insufficient_provider_funds', 'unverified_commitment_inclusion',
+        'stale_provider_snapshot', 'inconsistent_wallet_accounting'];
 
     /** Exact fixed messages only; never log provider text, class names, IDs or amounts. */
     public static function failureCode(\Throwable $failure): string
@@ -100,6 +102,9 @@ final class DynamicFinancialEvidenceDiagnostics
             'dynamic_authority_calculation_not_exact', 'dynamic_authority_currency_precision_unverified',
             'dynamic_amount_not_exactly_representable_in_wallet_ledger', 'dynamic_authority_rail_semantics_unsupported',
             'dynamic_wallet_authenticated_snapshot_unavailable', 'dynamic_wallet_snapshot_binding_changed',
+            'dynamic_insufficient_available_funds', 'dynamic_reservation_balance_inconsistent',
+            'dynamic_v2_wallet_accounting_inconsistent', 'dynamic_v2_financial_books_inconsistent',
+            'dynamic_execution_provider_funds_unavailable',
             'dynamic_provider_quote_disabled', 'dynamic_quote_registration_evidence_unavailable',
         ];
         // Bound traversal even for an unexpected exception implementation.
@@ -161,6 +166,8 @@ final class DynamicFinancialEvidenceDiagnostics
                 'dynamic_beneficiary_evidence_integrity_failure', 'dynamic_acquisition_evidence_integrity_failure' => 'integrity',
                 'dynamic_beneficiary_acquisition_too_slow' => 'acquisition_deadline',
                 'dynamic_wallet_authenticated_credentials_unavailable' => 'credential_mutation',
+                'dynamic_reservation_balance_inconsistent', 'dynamic_v2_financial_books_inconsistent',
+                'dynamic_v2_wallet_accounting_inconsistent' => 'inconsistent_wallet_accounting',
                 default => $category,
             };
         }

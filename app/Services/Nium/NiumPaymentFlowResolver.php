@@ -128,7 +128,7 @@ final class NiumPaymentFlowResolver
             if ($preference === 'DYNAMIC_VERIFIED') return $this->unavailable($result, 'same_currency_dynamic_unsupported');
             $result = [...$result, 'pipeline' => 'STANDARD', 'independent_admin_approval_required' => true];
             try {
-                // Exact existing HK/BH policy, including BH authorization and retained registration.
+                // Shared admission uses the saved tuple and its separately approved population.
                 $this->standard->assertPaymentSelection($owner, $provider, $payee);
                 if (config('wallet.transfer_controls.require_admin_approval', true) !== true
                     || NiumPayoutFxLockContract::decimal(config('wallet.transfer_controls.approval_threshold_amount', 0)) !== '0') {
@@ -152,9 +152,6 @@ final class NiumPaymentFlowResolver
                 'reason_codes' => ['existing_sgd_execution_controls_apply']];
         }
         if ($preference === 'STANDARD') return $this->unavailable($result, 'standard_currency_or_corridor_unsupported');
-        if ($payee->country_code !== $payee->destinationCountry()) {
-            return $this->unavailable($result, 'dynamic_split_country_unsupported');
-        }
         if (! in_array($method, ['LOCAL', 'SWIFT'], true) || $payee->payout_method !== $method) {
             return $this->unavailable($result, 'dynamic_payout_method_unsupported');
         }
@@ -162,7 +159,7 @@ final class NiumPaymentFlowResolver
         try {
             $scope = $this->verified->admissionScope($owner, [
                 'beneficiary_id' => $payee->id, 'balance_id' => $wallet->id, 'provider_account_id' => $account->id,
-                'destination_country' => $payee->country_code, 'destination_currency' => $payee->currency, 'payout_rail' => $method,
+                'destination_country' => $payee->destinationCountry(), 'destination_currency' => $payee->currency, 'payout_rail' => $method,
             ]);
             // GENERAL is the existing population-wide policy. Never create a scoped grant.
             if (DynamicPayoutEnvironment::configured()->identity === 'production') {
@@ -192,7 +189,7 @@ final class NiumPaymentFlowResolver
             if ($owner === null || $owner->status !== 'active') return $this->unavailable($result, 'payment_selection_changed');
             if ($this->verified->admissionScope($owner, [
                 'beneficiary_id' => $payee->id, 'balance_id' => $wallet->id, 'provider_account_id' => $account->id,
-                'destination_country' => $payee->country_code, 'destination_currency' => $payee->currency, 'payout_rail' => $method,
+                'destination_country' => $payee->destinationCountry(), 'destination_currency' => $payee->currency, 'payout_rail' => $method,
             ]) !== $scope) return $this->unavailable($result, 'payment_selection_changed');
             $currentPayee = $owner->beneficiaries()->with('provider')->findOrFail($payee->id);
             $currentWallet = $owner->balances()->findOrFail($wallet->id);

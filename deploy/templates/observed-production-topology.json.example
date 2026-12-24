@@ -1,0 +1,58 @@
+{
+  "status": "DRAFT_BLOCKED",
+  "template_kind": "observed-topology-evidence-fragment-not-a-runtime-manifest",
+  "runtime_topology": "root_crontab_shared_supervisor",
+  "confinement_backend": "mount_namespace",
+  "active_release": "/var/www/origin_wallet_releases/va02-discovery-20261221",
+  "shared_storage": "/var/www/origin_wallet/storage",
+  "scheduler": {
+    "adapter": "root_crontab_flock_wrapper",
+    "user": "root",
+    "entry": "* * * * * /usr/bin/flock -n /var/run/origin_wallet_sgd_schedule.lock /usr/local/bin/origin-wallet-sgd-schedule >> /var/log/origin_wallet_sgd_schedule.log 2>&1",
+    "complete_crontab_sha256": "REQUIRES_PRIVATE_COMPLETE_OPERATOR_EVIDENCE",
+    "wrapper": "/usr/local/bin/origin-wallet-sgd-schedule",
+    "complete_wrapper_sha256": "REQUIRES_PRIVATE_COMPLETE_OPERATOR_EVIDENCE",
+    "runtime_user": "www-data",
+    "php_binary": "/usr/bin/php8.3",
+    "admission_directory": "/var/lib/origin-wallet/nium-sgd-admission",
+    "lock_spelling": "/var/run/origin_wallet_sgd_schedule.lock",
+    "lock_canonical": "/run/origin_wallet_sgd_schedule.lock",
+    "lock_device": "REQUIRES_OPERATOR_STAT_EVIDENCE",
+    "lock_inode": "REQUIRES_OPERATOR_STAT_EVIDENCE",
+    "lock_mode": "0644",
+    "atomic_install_protocol": "UNPROVEN_MUTATION_DISABLED"
+  },
+  "supervisor": {
+    "adapter": "shared_daemon_exact_process",
+    "process": "origin_wallet_worker:origin_wallet_worker_00",
+    "program_file": "/etc/supervisor/conf.d/origin_wallet-worker.conf",
+    "complete_program_sha256": "REQUIRES_PRIVATE_COMPLETE_OPERATOR_EVIDENCE",
+    "main_config": "REQUIRES_VERIFIED_SHARED_DAEMON_MAIN_CONFIG",
+    "persistent_launch_and_drain_fence": "UNPROVEN_MUTATION_DISABLED",
+    "staging_process_readonly_inventory": "origin_wallet_staging_worker:origin_wallet_staging_worker_00"
+  },
+  "fpm": {
+    "unit": "origin-wallet-sgd-quote-fix-fpm.service",
+    "unit_file": "/etc/systemd/system/origin-wallet-sgd-quote-fix-fpm.service",
+    "kill_mode": "control-group",
+    "timeout_stop_seconds": 90,
+    "graceful_financial_drain": "UNPROVEN",
+    "pools": [
+      {"path": "/etc/php/8.3/fpm-sgd-quote-fix/pool.d/origin-wallet-sgd.conf", "socket": "/run/php/origin-wallet-sgd-quote-fix.sock", "sha256": "REQUIRES_COMPLETE_OPERATOR_EVIDENCE"},
+      {"path": "/etc/php/8.3/fpm-sgd-quote-fix/pool.d/origin-wallet-admin-email-mfa.conf", "socket": "/run/php/origin-wallet-admin-email-mfa.sock", "sha256": "REQUIRES_COMPLETE_OPERATOR_EVIDENCE"}
+    ]
+  },
+  "nginx": {
+    "observed_path": "/etc/nginx/sites-enabled/api.originwallet.asia",
+    "canonical_target": "REQUIRES_OPERATOR_SYMLINK_AND_TARGET_EVIDENCE",
+    "sha256": "REQUIRES_PRIVATE_COMPLETE_OPERATOR_EVIDENCE",
+    "explicit_release_occurrences": 3,
+    "dynamic_script_expression": "$realpath_root$fastcgi_script_name"
+  },
+  "blockers": [
+    "shared_supervisor_persistent_fence_unproven",
+    "root_crontab_atomic_install_unproven",
+    "financial_drain_unproven",
+    "strict_path_ownership_prerequisites_unresolved"
+  ]
+}

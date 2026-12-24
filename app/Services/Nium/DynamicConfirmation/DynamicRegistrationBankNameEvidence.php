@@ -24,6 +24,8 @@ final readonly class DynamicRegistrationBankNameEvidence
         $environment->assertBinding($binding['base_url']);
         $nium = app(NiumService::class);
         $client = $nium->clientId();
+        $generalStandard = ($binding['standard_admission_contract'] ?? null) === \App\Services\Nium\NiumStandardUsdSwiftAdmission::CONTRACT;
+        if (isset($binding['standard_admission_contract']) && ! $generalStandard) self::refuse();
         if ($client !== $binding['client'] || (string) $account->user_id !== (string) $beneficiary->user_id
             || (string) $account->provider_id !== (string) $beneficiary->provider_id
             || $account->provider?->code !== 'nium' || $account->provider?->status !== 'active'
@@ -33,9 +35,11 @@ final readonly class DynamicRegistrationBankNameEvidence
             || ! is_string($account->external_customer_id) || $account->external_customer_id === ''
             || $account->external_customer_id !== $binding['customer']
             || ! is_string($beneficiary->external_beneficiary_id) || $beneficiary->external_beneficiary_id === ''
-            || $beneficiary->country_code !== $binding['destination_country']
+            || (array_key_exists('standard_usd_swift_bank_country', $binding) ? $beneficiary->country_code !== $binding['destination_country']
+                : ! DynamicReceivingAccountBinding::matchesCountries($beneficiary, $binding))
             || $beneficiary->currency !== $binding['destination_currency'] || $beneficiary->payout_method !== $binding['payout_method']
-            || DynamicReceivingAccountBinding::fingerprint($beneficiary) !== $binding['current_receiving_record_sha256']) self::refuse();
+            || ($generalStandard ? DynamicReceivingAccountBinding::fingerprintWithCountries($beneficiary)
+                : DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $binding)) !== $binding['current_receiving_record_sha256']) self::refuse();
 
         $log = ApiRequestLog::query()->when(DB::transactionLevel() > 0, fn ($q) => $q->lockForUpdate())
             ->findOrFail($binding['registration_log_id']);

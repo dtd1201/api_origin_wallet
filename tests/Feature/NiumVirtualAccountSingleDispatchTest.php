@@ -3,7 +3,6 @@
 namespace Tests\Feature;
 
 use App\Models\ApiRequestLog;
-use App\Models\ApiToken;
 use App\Models\NiumApiExchangeEvidence;
 use App\Models\NiumVirtualAccount;
 use App\Models\NiumVirtualAccountDetailEnrichment as Enrichment;
@@ -12,29 +11,30 @@ use App\Models\NiumVirtualAccountOperation as Operation;
 use App\Models\NiumVirtualAccountRequest;
 use App\Models\UserProviderAccount;
 use App\Services\Nium\NiumPaymentIdService;
+use App\Services\Nium\NiumPaymentIdValidator;
 use App\Services\Nium\NiumVirtualAccountDetailEnrichmentService as EnrichmentService;
 use App\Services\Nium\NiumVirtualAccountSafetyLedger;
 use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Database\Events\TransactionCommitting;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountSingleDispatchTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     protected function setUp(): void
     {
         parent::setUp();
-        config(['database.connections.nium_dispatch_test' => ['driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true]]);
-        DB::setDefaultConnection('nium_dispatch_test');
-        $this->artisan('migrate', ['--database' => 'nium_dispatch_test', '--force' => true])->assertSuccessful();
         $this->configureLedgerTarget();
         config([
             'services.nium.auth' => ['mode' => 'header', 'header_name' => 'x-api-key', 'header_value' => 'test-key'],
@@ -48,7 +48,8 @@ class NiumVirtualAccountSingleDispatchTest extends TestCase
 
     protected function tearDown(): void
     {
-        DB::purge('nium_dispatch_test');
+        // Restore the test-only environment switch before the guarded BF36 cleanup.
+        $this->app->instance('env', 'testing');
         parent::tearDown();
     }
 
@@ -147,6 +148,77 @@ class NiumVirtualAccountSingleDispatchTest extends TestCase
         ];
     }
 
+    public function test_embedded_nul_response_uses_safe_projection_and_exact_encrypted_evidence_without_repost(): void
+    {
+        $account = $this->assignmentAccount();
+        $body = ['uniquePaymentId' => "VA\0INVALID"];
+        $rawResponse = json_encode($body, JSON_THROW_ON_ERROR);
+        Http::fake(function (Request $outgoing) use ($account, $rawResponse) {
+            $request = NiumVirtualAccountRequest::query()->sole();
+            $this->assertSame('POST', $outgoing->method());
+            $this->assertSame('https://nium.test'.$request->identity()->snapshot()['endpoint'], $outgoing->url());
+            $this->assertSame([$request->provider_request_id], $outgoing->header('x-request-id'));
+            $this->assertSame(['test-key'], $outgoing->header('x-api-key'));
+            $this->assertSame($account->id, $request->identity()->snapshot()['provider_account_id']);
+            $this->assertSame($request->identity()->snapshot()['payload'], $outgoing->data());
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertFalse(DB::connection()->getPdo()->inTransaction());
+
+            return Http::response($rawResponse, 200, ['Content-Type' => 'application/json']);
+        });
+
+        $operation = $this->assign($account);
+        $this->assertInstanceOf(Operation::class, $operation);
+        $request = NiumVirtualAccountRequest::query()->sole();
+        $log = ApiRequestLog::query()->sole();
+        $exchange = $log->niumExchangeEvidence;
+        $this->assertSame(Operation::UNKNOWN, $operation->status);
+        $this->assertSame(Operation::UNKNOWN, $request->operation_state);
+        $this->assertSame(2, $request->state_version);
+        $this->assertNull($operation->provider_payment_id);
+        $this->assertNull($operation->resolved_at);
+        $this->assertNull($operation->nium_virtual_account_id);
+        $this->assertNull($request->outcome);
+        $this->assertNull($request->resolution_api_request_log_id);
+        $this->assertSame($operation->id, $request->assignmentScope()->value('active_operation_id'));
+        $this->assertSame($account->provider_id, $log->provider_id);
+        $this->assertSame($account->user_id, $log->user_id);
+        $this->assertSame(config('services.nium.client_id'), $log->client_hash_id);
+        $this->assertSame('assign_payment_id', $log->operation);
+        $this->assertSame($operation->operation_id, $log->external_reference);
+        $this->assertSame('https://nium.test'.$request->identity()->snapshot()['endpoint'], $exchange->assignment_target);
+        $this->assertSame([$request->provider_request_id], $exchange->request_headers['x-request-id']);
+        $this->assertArrayNotHasKey('x-api-key', $exchange->request_headers);
+        $this->assertArrayNotHasKey('payment_id', $log->response_body);
+        $this->assertArrayNotHasKey('uniquePaymentId', $log->response_body);
+        $this->assertStringNotContainsString('\\u0000', json_encode($log->response_body, JSON_THROW_ON_ERROR));
+        $this->assertTrue($log->response_body['response_received']);
+        $this->assertFalse($log->response_body['no_response_received']);
+        $this->assertTrue($exchange->response_received);
+        $this->assertSame(1, $exchange->capture_version);
+        $this->assertSame($rawResponse, $exchange->raw_response_body);
+        $this->assertSame($body, json_decode($exchange->raw_response_body, true, flags: JSON_THROW_ON_ERROR));
+        $this->assertFalse(NiumPaymentIdValidator::isValid($body['uniquePaymentId']));
+        $this->assertSame(hash('sha256', $rawResponse), $exchange->response_body_sha256);
+        $this->assertSame(strlen($rawResponse), $exchange->response_byte_length);
+        $this->assertNotSame($rawResponse, DB::table('nium_api_exchange_evidence')->value('raw_response_body'));
+        $this->assertSame($operation->id, $this->assign($account)->id);
+        try {
+            $this->assign($account, 'new-key-after-nul');
+            $this->fail('An embedded NUL response cannot release ownership or authorize another POST.');
+        } catch (RuntimeException $exception) {
+            $this->assertStringContainsString('unresolved assignment', $exception->getMessage());
+        }
+        $this->assertSame($rawResponse, $log->fresh()->niumExchangeEvidence->raw_response_body);
+        $this->assertSame(1, NiumVirtualAccountDispatchAttempt::query()->count());
+        $this->assertSame(1, Operation::query()->count());
+        $this->assertSame(1, ApiRequestLog::query()->count());
+        $this->assertSame(1, NiumApiExchangeEvidence::query()->count());
+        $this->assertSame(0, NiumVirtualAccount::query()->count());
+        $this->assertSame(0, Enrichment::query()->count());
+        Http::assertSentCount(1);
+    }
+
     #[DataProvider('contradictoryDimensions')]
     public function test_contradictory_success_stays_unresolved_in_transport_and_direct_ledger_resolution(array $dimensions): void
     {
@@ -241,7 +313,7 @@ class NiumVirtualAccountSingleDispatchTest extends TestCase
         $account = $this->assignmentAccount();
         $profile = $account->user->profile()->create(['user_type' => 'business', 'country_code' => $before]);
         $token = 'isolated-bank-replay-token';
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $account->user_id, 'name' => 'bank-replay',
             'token_hash' => hash('sha256', $token), 'expires_at' => now()->addDay(),
         ]);
@@ -399,7 +471,7 @@ class NiumVirtualAccountSingleDispatchTest extends TestCase
     {
         $account = $this->assignmentAccount();
         $token = 'isolated-single-dispatch-test-token';
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $account->user_id, 'name' => 'test-token',
             'token_hash' => hash('sha256', $token), 'expires_at' => now()->addDay(),
         ]);
@@ -499,7 +571,12 @@ class NiumVirtualAccountSingleDispatchTest extends TestCase
             $this->assign($account);
             $this->fail('Activation interlock must fail closed.');
         } catch (RuntimeException $exception) {
-            $this->assertStringContainsString('inactive', $exception->getMessage());
+            // Assert the current gate's specific rejection, retaining zero dispatch assertions.
+            $this->assertSame(match ($interlock) {
+                'environment' => 'Nium VA allocation is disabled: allocation_production_disabled; saved requests remain available for status recovery.',
+                'account' => 'Nium VA allocation supports only USD / SELF_FUNDING_ACCOUNT / JPM_SG / WIRES using V1.',
+                'fence' => 'Nium VA allocation is disabled: allocation_cutover_required; saved requests remain available for status recovery.',
+            }, $exception->getMessage());
         }
         $this->assertSame(0, NiumVirtualAccountRequest::query()->count());
         Http::assertNothingSent();
@@ -584,8 +661,12 @@ class NiumVirtualAccountSingleDispatchTest extends TestCase
         } finally {
             $connection->setEventDispatcher($original);
         }
-        // SQLite :memory: disappears on the deliberate disconnect after uncertain commit;
-        // PostgreSQL tests cover durable rows surviving actual worker exit/ack failures.
+        // The durable PostgreSQL rows survive a disconnect after an uncertain commit.
+        $connection->reconnectIfMissingConnection();
+        $request = NiumVirtualAccountRequest::query()->sole();
+        $this->assertFalse($connection->getPdo()->inTransaction());
+        $this->assertSame($committed ? 1 : 0, $request->dispatchAttempt()->count());
+        $this->assertSame($committed ? Operation::SUBMITTING : Operation::CLAIMED, $request->operation_state);
         Http::assertNothingSent();
     }
 

@@ -74,6 +74,7 @@ final class DynamicReservationLedger
     {
         OwnerFirst::current([$wallet->user_id]);
         $wallet = Balance::query()->lockForUpdate()->findOrFail($wallet->id);
+        SharedWalletReservationInvariant::assertConsistent($wallet);
         $this->reservationFunds($wallet, self::storage($amount, true));
     }
 
@@ -81,9 +82,7 @@ final class DynamicReservationLedger
     {
         $reserved = BigDecimal::of(self::storage((string) $wallet->reserved_balance));
         $available = $this->bookAvailable($wallet, $reserved);
-        if ($available->isLessThan($amount) || $this->providerAvailable($wallet)->minus($reserved)->isLessThan($amount)) {
-            throw new RuntimeException('dynamic_insufficient_available_funds');
-        }
+        SharedWalletFundsPolicy::assertNew($wallet, $amount);
         return [$reserved, $available];
     }
 
@@ -240,12 +239,6 @@ final class DynamicReservationLedger
             throw new RuntimeException('dynamic_reservation_balance_inconsistent');
         }
         return $available;
-    }
-
-    private function providerAvailable(Balance $wallet): BigDecimal
-    {
-        // The confirmation evidence source establishes authenticity separately.
-        return BigDecimal::of(DynamicProviderBalance::normalize($wallet->raw_data['provider_available_balance'] ?? null));
     }
 
     private function entry(NiumDynamicIntent $intent, Balance $wallet, string $reservationId,

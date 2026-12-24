@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Models\ApiToken;
 use App\Models\AuditLog;
 use App\Models\NiumVirtualAccount;
 use App\Models\NiumVirtualAccountDetailEnrichment as Enrichment;
@@ -26,18 +25,17 @@ use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountLedgerWebhookTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     protected function setUp(): void
     {
         parent::setUp();
-        config(['database.connections.nium_webhook_test' => ['driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true]]);
-        DB::setDefaultConnection('nium_webhook_test');
-        $this->artisan('migrate', ['--database' => 'nium_webhook_test', '--force' => true])->assertSuccessful();
         $this->configureLedgerTarget();
         config([
             'services.nium.auth' => ['mode' => 'header', 'header_name' => 'x-api-key', 'header_value' => 'test-key'],
@@ -51,7 +49,6 @@ class NiumVirtualAccountLedgerWebhookTest extends TestCase
     {
         // All enrolled webhook scenarios must make zero outbound provider requests.
         Http::assertNothingSent();
-        DB::purge('nium_webhook_test');
         parent::tearDown();
     }
 
@@ -98,7 +95,7 @@ class NiumVirtualAccountLedgerWebhookTest extends TestCase
     private function recoveryAdmin(bool $permitted = true): User
     {
         $user = User::factory()->create();
-        $user->roles()->create(['role_code' => $permitted ? 'admin' : 'user']);
+        $user->roles()->create(['role_code' => $permitted ? 'admin' : 'support_agent']);
 
         return $user;
     }
@@ -106,7 +103,7 @@ class NiumVirtualAccountLedgerWebhookTest extends TestCase
     private function adminRetry(WebhookEvent $event, User $user): TestResponse
     {
         $token = Str::random(80);
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $user->id, 'name' => 'recovery-test', 'token_hash' => hash('sha256', $token),
             'expires_at' => now()->addDay(),
         ]);
@@ -180,7 +177,9 @@ class NiumVirtualAccountLedgerWebhookTest extends TestCase
             app(NiumWebhookService::class)->reprocessWebhookEvent($event->provider, $event);
             $this->fail('Enrolled recovery must reject an uncommitted outer transaction.');
         } catch (RuntimeException $exception) {
-            $this->assertSame('VA webhook recovery requires a top-level connection.', $exception->getMessage());
+            $this->assertInstanceOf(\App\Services\Wallet\Concurrency\OwnerLockContractViolation::class, $exception);
+            $this->assertSame($rawPdo ? 'An application-managed PDO transaction is active.'
+                : 'Provider I/O and new roots require no active application transaction.', $exception->getMessage());
         } finally {
             if ($rawPdo) {
                 $connection->getPdo()->rollBack();

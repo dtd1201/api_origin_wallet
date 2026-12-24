@@ -5,8 +5,10 @@ namespace Tests\Feature;
 use App\Models\{ApiRequestLog, Balance, Beneficiary, IntegrationProvider, LedgerEntry, Transfer, User, UserProviderAccount};
 use App\Services\Integrations\ProviderTransferManager;
 use App\Services\Nium\{NiumBeneficiaryService, NiumSgdAdmissionFence, NiumSgdLocalPayoutGate, NiumStandardFeeEvidence, NiumStandardUsdSwiftAdmission, NiumTransferPolicy, NiumTransferService};
+use App\Services\Nium\DynamicConfirmation\DynamicPayoutWalletSnapshot;
 use App\Services\Wallet\TransferApprovalService;
 use App\Services\Wallet\Concurrency\OwnerFirst;
+use Brick\Math\BigDecimal;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\Facades\{Cache, Crypt, DB, Http};
@@ -22,6 +24,11 @@ final class NiumStandardUsdSwiftAdmissionTest extends TestCase
     private IntegrationProvider $provider;
     private NiumStandardUsdSwiftAdmission $admission;
     private bool $providerSupportsCorridor = true;
+    private array $providerDestinations = ['BH'];
+    private array $providerWallets = [];
+    private array $providerWalletObservations = [];
+    private array $acceptedRemittances = [];
+    private int $remittanceAttempts = 0;
 
     public function runDatabaseMigrations(): void
     {
@@ -84,6 +91,9 @@ final class NiumStandardUsdSwiftAdmissionTest extends TestCase
             'services.nium.base_url' => 'https://gatewaysandbox.nium.com',
             'services.nium.client_id' => 'bf36-test-client',
             'services.nium.auth' => ['mode' => 'header', 'header_name' => 'x-api-key', 'header_value' => 'bf36-fake-key'],
+            'services.nium.wallet_balance_endpoint' => '/api/v1/client/{clientHashId}/customer/{customerHashId}/wallet/{walletHashId}',
+            'services.nium.transfer_endpoint' => '/api/v1/client/{clientHashId}/customer/{customerHashId}/wallet/{walletHashId}/remittance',
+            'services.nium.transfer_status_endpoint' => '/api/v1/client/{clientHashId}/customer/{customerHashId}/wallet/{walletHashId}/remittance/{systemReferenceNumber}/audit',
             'services.nium.webhook.static_header_name' => 'x-partner-key',
             'services.nium.webhook.static_header_value' => 'bf36-fake-partner-key',
             'services.nium.supported_corridors' => [],
@@ -91,6 +101,8 @@ final class NiumStandardUsdSwiftAdmissionTest extends TestCase
             'services.nium.payout_fx_enabled' => false,
             'nium_standard_usd_swift.enabled' => true,
             'nium_standard_usd_swift.authorization' => null,
+            'nium_standard_usd_swift.population_enabled' => false,
+            'nium_standard_usd_swift.population_authorization' => null,
             'nium_standard_usd_swift.corridor_valid_seconds' => 3600,
             'wallet.ledger.enabled' => true,
             'wallet.ledger.require_synced_balance' => true,
@@ -501,73 +513,132 @@ final class NiumStandardUsdSwiftAdmissionTest extends TestCase
     public function test_emergency_disable_rejects_admission_approval_and_undispatched_execution(): void
     {
         $this->requirePostgres();
-        [$beneficiary] = $this->beneficiary();
+        [$beneficiary, $account] = $this->beneficiary();
         $this->authorize($beneficiary);
         $transfer = $this->sealedTransfer($beneficiary);
+        $seal = $transfer->raw_data[NiumStandardUsdSwiftAdmission::KEY];
+        $requests = count(Http::recorded());
         config()->set('nium_standard_usd_swift.enabled', false);
         $this->assertFalse($this->admission->projection($beneficiary)['allowed']);
         $this->assertRejected(fn () => $this->admission->prepare($beneficiary));
-        $this->assertRejected(fn () => app(TransferApprovalService::class)->approve($transfer, User::factory()->create()),
+        $this->assertRejected(fn () => app(TransferApprovalService::class)->approve($transfer, $this->admin()),
             'standard_usd_swift_instruction_changed_or_expired');
         $this->assertSame('approval_required', $transfer->fresh()->status);
         $this->assertSame(0, $transfer->approvals()->count());
-        $transfer->approvals()->create(['approver_user_id' => User::factory()->create()->id, 'action' => 'approved']);
+        $this->assertCount($requests, Http::recorded(), 'Disabled admission/approval must refuse before provider I/O.');
+        $transfer->approvals()->create(['approver_user_id' => $this->admin()->id, 'action' => 'approved']);
         $transfer->update(['status' => 'approved']);
         $this->assertRejected(fn () => app(NiumTransferService::class)->submitTransfer($this->provider, $transfer),
             'standard_usd_swift_instruction_changed_or_expired');
+        $this->assertSame([['url' => $this->walletUrl($account), 'spendable' => '1000.00000000']], $this->providerWalletObservations);
+        $this->assertSame('approved', $transfer->fresh()->status);
+        $this->assertNull($transfer->fresh()->provider_operation_key);
+        $this->assertSame($seal, $transfer->fresh()->raw_data[NiumStandardUsdSwiftAdmission::KEY]);
+        $this->assertDatabaseCount('ledger_entries', 0);
+        $this->assertSame('1000.00000000', Balance::query()->where('user_id', $account->user_id)->sole()->available_balance);
+        $this->assertSame('1000.00000000', $this->providerWallets[$this->walletUrl($account)]['spendable']);
         $this->assertNoRemittance();
     }
 
     public function test_disable_between_claim_and_wire_rejects_the_final_dispatch_callback(): void
     {
         $this->requirePostgres();
-        [$beneficiary] = $this->beneficiary();
+        [$beneficiary, $account] = $this->beneficiary();
         $this->authorize($beneficiary);
         $transfer = $this->sealedTransfer($beneficiary);
+        $seal = $transfer->raw_data[NiumStandardUsdSwiftAdmission::KEY];
+        $claims = 0;
         // Updated is after the submitting claim but before NiumService sends the POST.
-        Transfer::updated(function (Transfer $current): void {
+        Transfer::updated(function (Transfer $current) use (&$claims): void {
             if ($current->wasChanged('status') && $current->status === 'submitting') {
+                ++$claims;
                 config()->set('nium_standard_usd_swift.enabled', false);
             }
         });
         try {
             $this->assertRejected(fn () => app(TransferApprovalService::class)->approve($transfer,
-                User::factory()->create(), null, app(ProviderTransferManager::class)),
+                $this->admin(), null, app(ProviderTransferManager::class)),
                 'standard_usd_swift_instruction_changed_or_expired');
         } finally {
             Transfer::flushEventListeners();
         }
+        $this->assertSame(1, $claims, 'The disable must occur after exactly one durable submission claim.');
         $this->assertSame('payout_terms_expired_or_changed', $transfer->fresh()->failure_code);
+        $this->assertSame('failed', $transfer->fresh()->status);
+        $operationKey = $transfer->fresh()->provider_operation_key;
+        $this->assertNotEmpty($operationKey);
+        $this->assertSame($seal, $transfer->fresh()->raw_data[NiumStandardUsdSwiftAdmission::KEY]);
+        $this->assertSame(array_fill(0, 2, ['url' => $this->walletUrl($account), 'spendable' => '1000.00000000']), $this->providerWalletObservations);
+        $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $transfer->id)->where('entry_type', 'hold')->count());
+        $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $transfer->id)->where('entry_type', 'release')->count());
+        $this->assertSame(0, LedgerEntry::query()->where('entry_type', 'debit')->count());
+        $balance = Balance::query()->where('user_id', $account->user_id)->sole();
+        $this->assertSame('0.00000000', $balance->reserved_balance);
+        $this->assertSame('1000.00000000', $balance->available_balance);
+        $this->assertSame('1000.00000000', $balance->ledger_balance);
+        $this->assertSame('1000.00000000', $this->providerWallets[$this->walletUrl($account)]['spendable']);
+        $requests = count(Http::recorded());
+        app(TransferApprovalService::class)->approve($transfer->fresh(), $this->admin(), null, app(ProviderTransferManager::class));
+        $this->assertCount($requests, Http::recorded(), 'Approving the failed result must not create another dispatch.');
+        $this->assertSame(1, $transfer->approvals()->count());
+        $this->assertSame($operationKey, $transfer->fresh()->provider_operation_key);
+        $this->assertDatabaseCount('ledger_entries', 2);
         $this->assertNoRemittance();
     }
 
-    public function test_customer_submit_admin_approve_dispatch_and_reconcile_preserve_principal_hold(): void
+    public static function lifecycleAuthorizations(): array
+    { return [['BH', false], ['HK', true], ['SG', true], ['DE', true]]; }
+
+    #[DataProvider('lifecycleAuthorizations')]
+    public function test_customer_submit_admin_approve_dispatch_and_reconcile_preserve_principal_hold(string $bankCountry, bool $generic): void
     {
         $this->requirePostgres();
-        [$beneficiary, $account] = $this->beneficiary();
-        $this->authorize($beneficiary);
+        $this->providerDestinations = [$bankCountry];
+        [$beneficiary, $account] = $this->beneficiary(bankCountry: $bankCountry);
+        if ($generic) $this->authorizePopulation($beneficiary);
+        else $this->authorize($beneficiary);
         // Supply an authenticated test user; ownership/profile middleware and payout validation remain active.
         $this->withoutMiddleware(\App\Http\Middleware\AuthenticateApiToken::class)->actingAs($account->user);
         $response = $this->postJson('/api/user/users/'.$account->user_id.'/transfers', $this->instruction($beneficiary))
             ->assertCreated()->assertJsonPath('status', 'approval_required');
         $transfer = Transfer::query()->findOrFail($response->json('id'));
+        $seal = $transfer->raw_data[NiumStandardUsdSwiftAdmission::KEY];
         $this->assertNoRemittance();
         $this->assertRejected(fn () => app(ProviderTransferManager::class)->submitTransfer($this->provider, $transfer),
             'Admin approval is required before submitting this transfer.');
-        $pending = app(TransferApprovalService::class)->approve($transfer, User::factory()->create(), null, app(ProviderTransferManager::class));
+        $pending = app(TransferApprovalService::class)->approve($transfer, $this->admin(), null, app(ProviderTransferManager::class));
         $this->assertSame('pending', $pending->status);
         $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $transfer->id)->where('entry_type', 'hold')->count());
         $balance = Balance::query()->where('user_id', $account->user_id)->sole();
         $this->assertSame('10.00000000', $balance->reserved_balance);
         $this->assertSame('990.00000000', $balance->available_balance);
-        app(TransferApprovalService::class)->approve($pending, User::factory()->create(), null, app(ProviderTransferManager::class));
+        $this->assertSame('1000.00000000', $balance->ledger_balance);
+        $this->assertSame(array_fill(0, 2, ['url' => $this->walletUrl($account), 'spendable' => '1000.00000000']), $this->providerWalletObservations);
+        $this->assertSame('990.00000000', $this->providerWallets[$this->walletUrl($account)]['spendable']);
+        $requests = count(Http::recorded());
+        app(TransferApprovalService::class)->approve($pending, $this->admin(), null, app(ProviderTransferManager::class));
+        $this->assertCount($requests, Http::recorded());
         $this->assertCount(1, collect(Http::recorded())->filter(fn ($pair) => $pair[0]->method() === 'POST' && str_contains($pair[0]->url(), '/remittance')));
+        $this->assertSame(1, $this->remittanceAttempts);
+        $this->assertCount(1, $this->acceptedRemittances);
+        $this->assertSame(1, $transfer->approvals()->count());
+        $this->assertSame(0, LedgerEntry::query()->where('entry_type', 'debit')->count());
+        $snapshot = app(DynamicPayoutWalletSnapshot::class)->refresh($account->user, $balance->fresh());
+        $this->assertSame('990.00000000', $snapshot['available'], 'A post-acceptance GET must reflect the single accepted debit.');
         config()->set('nium_standard_usd_swift.enabled', false);
         $this->travel(2)->days();
         $completed = app(ProviderTransferManager::class)->syncTransferStatus($this->provider, $pending->fresh());
         $this->assertSame('completed', $completed->status);
         $this->assertSame('0.00000000', $balance->fresh()->reserved_balance);
         $this->assertSame('990.00000000', $balance->fresh()->ledger_balance);
+        app(ProviderTransferManager::class)->syncTransferStatus($this->provider, $completed->fresh());
+        $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $transfer->id)->where('entry_type', 'hold')->count());
+        $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $transfer->id)->where('entry_type', 'debit')->count());
+        $this->assertSame(0, LedgerEntry::query()->where('entry_type', 'release')->count());
+        $this->assertSame('990.00000000', $balance->fresh()->available_balance);
+        $this->assertSame('990.00000000', $this->providerWallets[$this->walletUrl($account)]['spendable']);
+        $this->assertSame($seal, $transfer->fresh()->raw_data[NiumStandardUsdSwiftAdmission::KEY]);
+        $this->assertSame(1, $this->remittanceAttempts);
     }
 
     public function test_missing_echo_retained_validation_under_financial_locks_has_no_http(): void
@@ -611,7 +682,207 @@ final class NiumStandardUsdSwiftAdmissionTest extends TestCase
         return $approval;
     }
 
-    private function beneficiary(?UserProviderAccount $account = null, ?array $echo = null): array
+    private function admin(): User
+    {
+        $admin = User::factory()->create(['status' => 'active']);
+        $admin->roles()->create(['role_code' => 'admin']);
+        return $admin;
+    }
+
+    private function authorizePopulation(Beneficiary $beneficiary): array
+    {
+        $approval = $this->authorize($beneficiary);
+        $approval['schema_version'] = 3;
+        $approval['mode'] = 'PERMANENT_POPULATION';
+        $approval['scope'] = $this->admission->genericBusinessScope($beneficiary);
+        $approval['reference'] = 'SYNTHETIC-generic-population-approval';
+        config()->set(['nium_standard_usd_swift.population_enabled' => true,
+            'nium_standard_usd_swift.population_authorization' => $approval]);
+        return $approval;
+    }
+
+    public static function providerSupportedDestinations(): array
+    {
+        // Synthetic data, never a claim of live Nium support.
+        return [['HK'], ['BH'], ['SG'], ['DE'], ['NZ']];
+    }
+
+    #[DataProvider('providerSupportedDestinations')]
+    public function test_generic_standard_lifecycle_binds_provider_supported_destination_data(string $country): void
+    {
+        $this->providerDestinations = [$country];
+        [$payee] = $this->beneficiary(bankCountry: $country);
+        $this->authorizePopulation($payee);
+        $transfer = $this->sealedTransfer($payee);
+        $binding = $this->admission->assertTransfer($transfer);
+        $this->assertSame(NiumStandardUsdSwiftAdmission::CONTRACT, $binding['contract_version']);
+        $this->assertSame('HK', $binding['scope']['company_country']);
+        $this->assertSame($country, $binding['scope']['destination_country']);
+        $this->assertSame($country, $binding['bank_country']);
+        $this->assertSame(['regulatory_region' => 'HK', 'country' => 'HK', 'type' => 'BUSINESS'], $binding['sender']);
+        $this->assertSame('USD', app(NiumTransferPolicy::class)->providerPayload($transfer, [['code' => 'IR01811']])['payout']['sourceCurrency']);
+        $requests = count(Http::recorded());
+        OwnerFirst::transfer($transfer, fn () => $this->admission->assertTransfer($transfer->fresh()));
+        app(TransferApprovalService::class)->approve($transfer, $this->admin());
+        $this->assertSame('approved', $transfer->fresh()->status);
+        $this->assertCount($requests, Http::recorded(), 'Approval and retained validation must not acquire evidence.');
+        $this->assertNoRemittance();
+    }
+
+    public function test_exact_bh_permission_cannot_authorize_the_sg_incident_tuple(): void
+    {
+        [$payee] = $this->beneficiary(bankCountry: 'SG');
+        $this->authorize($payee);
+        $this->assertRejected(fn () => $this->admission->prepare($payee));
+        config()->set('nium_standard_usd_swift.population_enabled', true);
+        $this->assertRejected(fn () => $this->admission->prepare($payee));
+        Http::assertNothingSent();
+    }
+
+    public static function changedCountryFacts(): array { return [['country_code', 'DE'], ['bank_country_code', 'DE']]; }
+
+    #[DataProvider('changedCountryFacts')]
+    public function test_either_country_change_invalidates_new_standard_instruction(string $field, string $country): void
+    {
+        $this->providerDestinations = ['SG'];
+        [$payee] = $this->beneficiary(bankCountry: 'SG');
+        $this->authorizePopulation($payee);
+        $transfer = $this->sealedTransfer($payee);
+        $requests = count(Http::recorded());
+        $payee->update([$field => $country]);
+        $this->assertRejected(fn () => $this->admission->assertTransfer($transfer->fresh()), 'standard_usd_swift_instruction_changed_or_expired');
+        $this->assertCount($requests, Http::recorded());
+    }
+
+    public function test_historical_bh_seal_keeps_its_reader_after_generic_activation(): void
+    {
+        [$payee] = $this->beneficiary();
+        $this->authorize($payee);
+        $transfer = $this->sealedTransfer($payee);
+        $saved = $transfer->raw_data;
+        $this->authorizePopulation($payee);
+        $this->admission->assertTransfer($transfer->fresh());
+        $this->assertSame($saved, $transfer->fresh()->raw_data);
+        $this->assertArrayNotHasKey('contract_version', $this->saved($transfer)['binding']);
+    }
+
+    public function test_generic_activation_preserves_an_existing_unsealed_hk_instruction(): void
+    {
+        [$payee] = $this->beneficiary(bankCountry: 'HK');
+        // The pre-activation HK workflow did not seal the additional BH contract.
+        $transfer = $this->sealedTransfer($payee);
+        $this->assertArrayNotHasKey(NiumStandardUsdSwiftAdmission::KEY, $transfer->raw_data);
+        $this->authorizePopulation($payee);
+        app(NiumTransferPolicy::class)->assertTransfer($transfer, [['code' => 'IR01811']]);
+        Http::assertNothingSent();
+    }
+
+    public function test_generic_admin_creation_cannot_fabricate_an_unsealed_instruction(): void
+    {
+        [$payee] = $this->beneficiary(bankCountry: 'HK');
+        $this->authorizePopulation($payee);
+        $request = \Illuminate\Http\Request::create('/api/admin/transfers', 'POST', [
+            ...$this->instruction($payee), 'transfer_no' => 'SYNTHETIC-BF38-ADMIN']);
+        try {
+            app(\App\Http\Controllers\Api\Admin\TransferController::class)->store($request);
+            $this->fail('Generic Standard must use the customer sealed-admission boundary.');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $failure) {
+            $this->assertSame(422, $failure->getStatusCode());
+        }
+        $this->assertDatabaseCount('transfers', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_generic_permanent_permission_keeps_runtime_evidence_expiry(): void
+    {
+        $this->providerDestinations = ['SG'];
+        [$payee] = $this->beneficiary(bankCountry: 'SG');
+        $approval = $this->authorizePopulation($payee);
+        $transfer = $this->sealedTransfer($payee);
+        $this->assertArrayNotHasKey('valid_until', $approval);
+        $this->assertTrue($this->admission->projection($payee)['allowed']);
+        $this->travel(61)->minutes();
+        $this->assertRejected(fn () => $this->admission->assertTransfer($transfer->fresh()), 'standard_usd_swift_instruction_changed_or_expired');
+        $this->assertSame($approval, config('nium_standard_usd_swift.population_authorization'));
+    }
+
+    #[DataProvider('invalidProfiles')]
+    public function test_generic_permission_does_not_expand_sender_population(array $changes): void
+    {
+        [$payee] = $this->beneficiary(bankCountry: 'SG');
+        $this->authorizePopulation($payee);
+        $payee->user->kycProfile->update($changes);
+        $this->assertRejected(fn () => $this->admission->prepare($payee->fresh()));
+        Http::assertNothingSent();
+    }
+
+    public function test_generic_permission_rejects_unapproved_beneficiary_type_and_missing_fee_policy(): void
+    {
+        [$payee] = $this->beneficiary(bankCountry: 'SG');
+        $approval = $this->authorizePopulation($payee);
+        $payee->update(['beneficiary_type' => 'individual']);
+        $this->assertRejected(fn () => $this->admission->prepare($payee->fresh()));
+        $payee->update(['beneficiary_type' => 'business']);
+        foreach (['fee_policy_basis', 'evidence_sha256', 'provider_fee_applicability'] as $field) {
+            $invalid = $approval;
+            unset($invalid[$field]);
+            config()->set('nium_standard_usd_swift.population_authorization', $invalid);
+            $this->assertRejected(fn () => $this->admission->prepare($payee->fresh()));
+        }
+        $approval['provider_fee_applicability'] = 'ASSUMED_ZERO_FEES';
+        config()->set('nium_standard_usd_swift.population_authorization', $approval);
+        $this->assertRejected(fn () => $this->admission->prepare($payee->fresh()));
+        Http::assertNothingSent();
+    }
+
+    public function test_generic_business_permission_cannot_replace_provider_support(): void
+    {
+        [$payee] = $this->beneficiary(bankCountry: 'SG');
+        $this->authorizePopulation($payee);
+        // Fake provider supplies BH only. No configured rows may grant SG.
+        config()->set('services.nium.supported_corridors', [$this->corridor('SG')]);
+        $this->assertRejected(fn () => $this->admission->prepare($payee));
+        $this->assertDatabaseCount('transfers', 0);
+        $this->assertNoRemittance();
+    }
+
+    public function test_generic_authenticated_details_fallback_retains_actual_bank_country_under_locks(): void
+    {
+        $this->providerDestinations = ['SG'];
+        [$payee] = $this->beneficiary(echo: [], bankCountry: 'SG');
+        $this->authorizePopulation($payee);
+        $transfer = $this->sealedTransfer($payee);
+        $binding = $this->saved($transfer)['binding'];
+        $this->assertSame('SG', $binding['customer_details']['scope']['schema_query']['destinationCountry']);
+        $requests = count(Http::recorded());
+        OwnerFirst::transfer($transfer, fn () => $this->admission->assertTransfer($transfer->fresh()));
+        $this->assertCount($requests, Http::recorded());
+    }
+
+    public function test_independent_admin_is_enforced_for_direct_service_calls_and_submission_receipts(): void
+    {
+        [$payee] = $this->beneficiary();
+        $this->authorize($payee);
+        $transfer = $this->sealedTransfer($payee);
+        $owner = $payee->user;
+        $owner->roles()->create(['role_code' => 'admin']);
+        $this->assertRejected(fn () => app(TransferApprovalService::class)->approve($transfer, $owner),
+            'An active independent Admin with transfer approval permission is required.');
+        foreach ([User::factory()->create(['status' => 'active']), $this->admin()->forceFill(['status' => 'inactive'])] as $actor) {
+            $actor->save();
+            $this->assertRejected(fn () => app(TransferApprovalService::class)->approve($transfer, $actor),
+                'An active independent Admin with transfer approval permission is required.');
+        }
+        $this->assertSame(0, $transfer->approvals()->count());
+        $transfer->approvals()->create(['approver_user_id' => $owner->id, 'action' => 'approved']);
+        $this->assertRejected(fn () => app(TransferApprovalService::class)->ensureApprovedForSubmission($transfer),
+            'Admin approval is required before submitting this transfer.');
+        app(TransferApprovalService::class)->approve($transfer, $this->admin());
+        app(TransferApprovalService::class)->ensureApprovedForSubmission($transfer->fresh());
+        $this->assertNoRemittance();
+    }
+
+    private function beneficiary(?UserProviderAccount $account = null, ?array $echo = null, string $country = 'HK', string $bankCountry = 'BH'): array
     {
         if ($account === null) {
             $user = User::factory()->create(['kyc_status' => 'verified', 'status' => 'active']);
@@ -626,15 +897,22 @@ final class NiumStandardUsdSwiftAdmissionTest extends TestCase
                 'reconciliation_status' => 'reconciled', 'customer_id_verified_at' => now()->subMinute(),
                 'wallet_id_verified_at' => now()->subMinute(), 'provider_ids_verified_at' => now()->subMinute(),
             ]);
-            Balance::query()->create(['user_id' => $user->id, 'provider_id' => $this->provider->id,
+            $balance = Balance::query()->create(['user_id' => $user->id, 'provider_id' => $this->provider->id,
                 'external_account_id' => $account->external_account_id, 'currency' => 'USD',
                 'available_balance' => '1000', 'ledger_balance' => '1000', 'reserved_balance' => '0', 'as_of' => now()]);
+            // Provider spendable is independent of local holds. Only an accepted
+            // fake remittance reduces it; settlement must not subtract it again.
+            $this->providerWallets[$this->walletUrl($account)] = [
+                'owner' => $user->id, 'balance_id' => $balance->id,
+                'customer' => $account->external_customer_id, 'wallet' => $account->external_account_id,
+                'spendable' => '1000.00000000',
+            ];
         }
         $beneficiary = $account->user->beneficiaries()->create([
             'provider_id' => $this->provider->id, 'beneficiary_type' => 'business', 'company_name' => 'Fixture Corporate Payee',
             'full_name' => 'Fixture Corporate Payee',
-            'country_code' => 'HK', 'bank_country_code' => 'BH', 'currency' => 'USD', 'payout_method' => 'SWIFT',
-            'status' => 'active', 'account_number' => '1234567890', 'swift_bic' => 'ABCDBHBM',
+            'country_code' => $country, 'bank_country_code' => $bankCountry, 'currency' => 'USD', 'payout_method' => 'SWIFT',
+            'status' => 'active', 'account_number' => '1234567890', 'swift_bic' => 'ABCD'.$bankCountry.'22',
             'raw_data' => ['nium' => ['payoutMethod' => 'SWIFT']],
         ]);
         $beneficiary->update(['external_beneficiary_id' => 'fixture-beneficiary-'.$beneficiary->id]);
@@ -678,20 +956,77 @@ final class NiumStandardUsdSwiftAdmissionTest extends TestCase
         return json_decode(Crypt::decryptString($transfer->raw_data[NiumStandardUsdSwiftAdmission::KEY]), true, 64, JSON_THROW_ON_ERROR);
     }
 
-    private function corridor(): array
+    private function corridor(string $country = 'BH'): array
     {
-        return ['destinationCountry' => 'BH', 'destinationCurrency' => 'USD', 'payoutMethod' => 'SWIFT',
-            'beneficiaryAccountType' => 'CORPORATE', 'customerType' => 'CORPORATE', 'routingCodeType' => ['SWIFT']];
+        return ['destinationCountry' => $country, 'destinationCurrency' => 'USD', 'payoutMethod' => 'SWIFT',
+            'beneficiaryAccountType' => 'CORPORATE', 'customerType' => 'CORPORATE', 'customerCountry' => 'HK', 'routingCodeType' => ['SWIFT']];
+    }
+
+    private function walletUrl(UserProviderAccount $account): string
+    {
+        return 'https://gatewaysandbox.nium.com/api/v1/client/bf36-test-client/customer/'
+            .rawurlencode($account->external_customer_id).'/wallet/'.rawurlencode($account->external_account_id);
     }
 
     private function fakeProvider(): void
     {
         Http::fake(function ($request) {
+            OwnerFirst::outside();
             $this->assertSame(0, DB::transactionLevel(), 'Provider I/O must remain outside financial transactions.');
+            $this->assertFalse(DB::connection()->getPdo()->inTransaction());
+            if ($request->method() === 'POST' && str_ends_with($request->url(), '/remittance')) ++$this->remittanceAttempts;
+            foreach ($this->providerWallets as $url => $wallet) {
+                if ($request->method() === 'GET' && $request->url() === $url) {
+                    $this->assertSame(['bf36-fake-key'], $request->header('x-api-key'));
+                    $this->providerWalletObservations[] = ['url' => $url, 'spendable' => $wallet['spendable']];
+                    // Supported root-array wallet schema; monetary values remain exact strings.
+                    return Http::response([['clientHashId' => 'bf36-test-client', 'customerHashId' => $wallet['customer'],
+                        'walletHashId' => $wallet['wallet'], 'currency' => 'USD',
+                        'balance' => $wallet['spendable'], 'withHoldingBalance' => '0.00000000']]);
+                }
+                if ($request->method() === 'POST' && $request->url() === $url.'/remittance') {
+                    $this->assertTrue(config('nium_standard_usd_swift.enabled'), 'Disabled Standard execution must never reach provider transport.');
+                    $this->assertSame(['bf36-fake-key'], $request->header('x-api-key'));
+                    $this->assertSame('SHA', $request['payout']['swiftFeeType']);
+                    $this->assertSame('USD', $request['payout']['sourceCurrency']);
+                    $this->assertSame('USD', $request['payout']['destinationCurrency']);
+                    $this->assertSame('SWIFT', $request['payout']['payoutMethod']);
+                    $transfer = Transfer::query()->where('provider_id', $this->provider->id)->where('user_id', $wallet['owner'])
+                        ->where('raw_data->wallet->balance_id', (string) $wallet['balance_id'])->where('status', 'submitting')->sole();
+                    $this->assertNotEmpty($transfer->provider_operation_key);
+                    $this->assertArrayNotHasKey($transfer->provider_operation_key, $this->acceptedRemittances, 'A committed submission must not be replayed.');
+                    $debit = BigDecimal::of($transfer->source_amount)->toScale(8);
+                    $exact = NiumStandardFeeEvidence::exact($request->body());
+                    $this->assertTrue($debit->isEqualTo($exact['payout']['sourceAmount']));
+                    $remaining = BigDecimal::of($wallet['spendable'])->minus($debit);
+                    $this->assertFalse($remaining->isNegative(), 'Fake provider cannot accept an unfunded debit.');
+                    $reference = 'bf36-fixture-remittance-'.(count($this->acceptedRemittances) + 1);
+                    $this->acceptedRemittances[$transfer->provider_operation_key] = ['wallet_url' => $url, 'reference' => $reference];
+                    $this->providerWallets[$url]['spendable'] = (string) $remaining->toScale(8);
+                    return Http::response(['systemReferenceNumber' => $reference]);
+                }
+                foreach ($this->acceptedRemittances as $accepted) {
+                    if ($accepted['wallet_url'] === $url && $request->method() === 'GET'
+                        && $request->url() === $url.'/remittance/'.rawurlencode($accepted['reference']).'/audit') {
+                        return Http::response([['status' => 'COMPLETED', 'dateTime' => now()->toISOString()]]);
+                    }
+                }
+            }
             if (str_contains($request->url(), '/purposeCodes')) return Http::response([['purposeCode' => 'IR01811', 'description' => 'Goods']]);
-            if (str_contains($request->url(), '/supportedCorridors')) return Http::response($this->providerSupportsCorridor ? [$this->corridor()] : []);
+            if (str_contains($request->url(), '/api/v1/') && str_contains($request->url(), '/supportedCorridors')) {
+                $this->assertSame(['bf36-fake-key'], $request->header('x-api-key'));
+                return Http::response(['data' => $this->providerSupportsCorridor ? array_map(static fn ($country) => [
+                    'destination_country' => [$country], 'destination_currency' => 'USD',
+                    'payout_method' => 'SWIFT', 'routing_code_type' => 'SWIFT'], $this->providerDestinations) : []]);
+            }
+            if (str_contains($request->url(), '/supportedCorridors')) {
+                $this->assertSame(['bf36-fake-key'], $request->header('x-api-key'));
+                $rows = $this->providerSupportsCorridor && in_array($request['destinationCountry'], $this->providerDestinations, true)
+                    ? [$this->corridor($request['destinationCountry'])] : [];
+                return Http::response(['content' => $rows, 'number' => 0, 'totalPages' => 1, 'totalElements' => count($rows)]);
+            }
             if (str_contains($request->url(), '/validationSchemas')) {
-                $this->assertSame('BH', $request['destinationCountry']);
+                $this->assertContains($request['destinationCountry'], $this->providerDestinations);
                 return Http::response(['type' => 'object', 'properties' => [
                     'beneficiaryName' => ['type' => 'string'], 'beneficiaryAccountNumber' => ['type' => 'string'],
                     'routingCodeType1' => ['type' => 'string', 'const' => 'SWIFT'], 'routingCodeValue1' => ['type' => 'string'],
@@ -702,19 +1037,13 @@ final class NiumStandardUsdSwiftAdmissionTest extends TestCase
                 return Http::response([...app(NiumBeneficiaryService::class)->receivingAccountBinding($beneficiary),
                     'beneficiaryHashId' => $beneficiary->external_beneficiary_id]);
             }
-            if ($request->method() === 'POST' && str_ends_with($request->url(), '/remittance')) {
-                $this->assertSame('SHA', $request['payout']['swiftFeeType']);
-                return Http::response(['systemReferenceNumber' => 'bf36-fixture-remittance']);
-            }
-            if ($request->method() === 'GET' && str_ends_with($request->url(), '/audit')) {
-                return Http::response([['status' => 'COMPLETED', 'dateTime' => now()->toISOString()]]);
-            }
             throw new RuntimeException('Unexpected fake provider request: '.$request->method().' '.$request->url());
         });
     }
 
     private function assertNoRemittance(): void
     {
+        $this->assertSame(0, $this->remittanceAttempts, 'No remittance may reach the HTTP fake, including rejected attempts.');
         Http::assertNotSent(fn ($request) => $request->method() === 'POST' && str_contains($request->url(), '/remittance'));
     }
 }

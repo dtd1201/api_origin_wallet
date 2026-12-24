@@ -22,7 +22,7 @@ final class DynamicCorridorDiscovery
         $budget ??= DynamicAcquisitionBudget::start();
         $budget->check();
         $assertScope();
-        $filters = ['destinationCountry' => $beneficiary->country_code,
+        $filters = ['destinationCountry' => $binding['destination_country'] ?? $beneficiary->destinationCountry(),
             'destinationCurrency' => $beneficiary->currency, 'payoutMethod' => $beneficiary->payout_method,
             'customerType' => $user->kycProfile?->applicant_type === 'business' ? 'CORPORATE' : 'INDIVIDUAL',
             'beneficiaryAccountType' => $beneficiary->beneficiary_type === 'business' ? 'CORPORATE' : 'INDIVIDUAL'];
@@ -32,6 +32,7 @@ final class DynamicCorridorDiscovery
         if (is_array($cached) && is_string($cached['expires_at'] ?? null)
             && now()->lessThan($cached['expires_at']) && is_array($cached['rows'] ?? null)) {
             $rows = $cached['rows'];
+            $expiresAt = $cached['expires_at'];
         } else {
             $started = now();
             $rows = self::collectPages(function (int $page) use ($user, $binding, $filters, $path, $assertScope, $started, $budget): array {
@@ -74,6 +75,7 @@ final class DynamicCorridorDiscovery
                 }
                 return $body;
             });
+            $expiresAt = $started->copy()->addSeconds(DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Corridors))->toISOString();
             // Cache only a complete, scoped read. Failed refresh never falls back to expired data.
             Cache::put($key, ['rows' => $rows, 'expires_at' => $started->copy()->addSeconds(DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Corridors))->toISOString()],
                 $started->copy()->addSeconds(DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Corridors)));
@@ -87,7 +89,8 @@ final class DynamicCorridorDiscovery
         });
 
         return ['status' => $matches === [] ? 'NOT_LISTED' : 'LISTED', 'eligible' => false,
-            'reason_codes' => $matches === [] ? ['dynamic_client_corridor_not_listed'] : []];
+            'reason_codes' => $matches === [] ? ['dynamic_client_corridor_not_listed'] : [],
+            'response_sha256' => hash('sha256', json_encode($rows, JSON_THROW_ON_ERROR)), 'expires_at' => $expiresAt];
     }
 
     /** Pure bounded pagination. Preserve duplicate records; never accept partial or drifting totals. */

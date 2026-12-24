@@ -220,13 +220,8 @@ final class DynamicFinancialExecutionV2Service
         }
         $records = $this->validate($owner, $request, $document, $intent->id);
         $w = $records->wallet;
-        $reserved = \Brick\Math\BigDecimal::of($w->reserved_balance);
-        SharedWalletReservationInvariant::assertConsistent($w);
-        if ($reserved->isLessThan($intent->total_debit)
-            || \Brick\Math\BigDecimal::of(DynamicProviderBalance::normalize(
-                $w->raw_data['provider_available_balance'] ?? null))->isLessThan($reserved)) {
-            C::refuse('dynamic_v2_wallet_accounting_inconsistent');
-        }
+        SharedWalletFundsPolicy::assertReserved($w, (string) $intent->total_debit,
+            'nium_dynamic_reservation', $intent->financial_reservation_id);
         $this->assertTimeAndRevocation($a->id, $document);
     }
 
@@ -274,8 +269,8 @@ final class DynamicFinancialExecutionV2Service
         if ($s['provider_id'] !== (int) $provider->id || $wallet->currency !== 'USD'
             || $s['customer'] !== $account->external_customer_id || $s['wallet'] !== $wallet->external_account_id
             || $s['receiving_account_id'] !== $beneficiary->external_beneficiary_id
-            || $s['receiving_account_sha256'] !== DynamicReceivingAccountBinding::fingerprint($beneficiary)
-            || $s['destination_country'] !== $beneficiary->country_code || $s['destination_currency'] !== $beneficiary->currency
+            || $s['receiving_account_sha256'] !== DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $s)
+            || DynamicReceivingAccountBinding::matchesCountries($beneficiary, $s) === false || $s['destination_currency'] !== $beneficiary->currency
             || $s['payout_rail'] !== $beneficiary->payout_method) C::refuse('dynamic_financial_terms_changed');
         DynamicPayoutGate::assertWalletClear((int) $provider->id, $s['wallet'], $exceptIntent);
         $this->assertTimeAndRevocation(null, $document);

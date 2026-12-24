@@ -102,15 +102,14 @@ final class NiumDynamicBeneficiaryOptions
     public static function paymentClassification(?string $currency, ?string $residence, ?string $destination): array
     {
         $same = $currency === 'USD';
-        $split = $residence !== null && $destination !== null && $residence !== $destination;
         return ['flow' => $currency === null ? null : ($same ? 'SAME_CURRENCY' : 'CROSS_CURRENCY'),
             'source_currency' => 'USD', 'destination_currency' => $currency,
             'dynamic_readiness' => $currency === null ? 'SELECTION_REQUIRED'
-                : ($same ? 'SAME_CURRENCY_NOT_SUPPORTED' : ($split ? 'SPLIT_COUNTRY_NOT_SUPPORTED' : 'FINANCIAL_VALIDATION_REQUIRED')),
+                : ($same ? 'SAME_CURRENCY_NOT_SUPPORTED' : 'FINANCIAL_VALIDATION_REQUIRED'),
             'pipeline' => $currency === null ? null : ($same ? 'STANDARD_EXISTING_SCOPE_ONLY' : 'DYNAMIC_FINANCIAL_V2_VERIFIED'),
             'standard_admission_evaluated' => false, 'financial_authority' => 'NOT_EVALUATED',
             'payment_authorized' => false, 'confirmable' => false, 'fees' => null,
-            'requires_verified_quote_review_confirmation' => $currency !== null && ! $same && ! $split];
+            'requires_verified_quote_review_confirmation' => $currency !== null && ! $same];
     }
 
     private function values(array $tuples, string $field): array

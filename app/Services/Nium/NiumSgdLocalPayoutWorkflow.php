@@ -631,10 +631,7 @@ final class NiumSgdLocalPayoutWorkflow
         $amount = $hold === null ? $balance->available_balance : $balance->reserved_balance;
         // Retain main's conservative provider-snapshot coverage without changing reservation logic.
         if ($hold === null && isset($balance->raw_data['provider_available_balance'])) {
-            $providerAvailable = BigDecimal::of($balance->raw_data['provider_available_balance'])->minus($balance->reserved_balance);
-            if ($providerAvailable->isLessThan($amount)) {
-                $amount = (string) $providerAvailable;
-            }
+            $amount = (string) \App\Services\Nium\DynamicConfirmation\SharedWalletFundsPolicy::effectiveAvailable($balance, requireProvider: false);
         }
         $asOf = $this->fundingAsOf($balance);
         if (! config('wallet.ledger.enabled', true) || $asOf === null || $asOf->isFuture()

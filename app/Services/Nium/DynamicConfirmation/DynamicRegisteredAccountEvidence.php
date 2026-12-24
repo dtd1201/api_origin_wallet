@@ -99,7 +99,7 @@ final class DynamicRegisteredAccountEvidence
             }
         }
         if ($capture && $customerBound) $captured = $details;
-        return ['current_record_sha256' => DynamicReceivingAccountBinding::fingerprint($beneficiary),
+        return ['current_record_sha256' => DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $quoteBinding),
             'legal_entity' => $registered['clientLegalEntity'] ?? null,
             'registered_request_sha256' => $exchange->request_body_sha256,
             'registered_response_sha256' => $exchange->response_body_sha256,

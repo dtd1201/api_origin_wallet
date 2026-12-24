@@ -96,14 +96,15 @@ final readonly class DynamicProductionAdmission
         $payee = Beneficiary::query()->where('user_id', $owner->id)->findOrFail($s['beneficiary_id']);
         $wallet = Balance::query()->where('user_id', $owner->id)->findOrFail($s['balance_id']);
         if ((int) $payee->provider_id !== $s['provider_id'] || (int) $wallet->provider_id !== $s['provider_id']) self::deny();
-        $b = app(NiumDynamicPayoutQuoteService::class)->admissionLocalBinding($owner, $payee, $wallet);
+        $b = app(NiumDynamicPayoutQuoteService::class)->admissionLocalBinding($owner, $payee, $wallet, $s);
         foreach (['provider_account_id'=>'provider_account_id', 'balance_id'=>'balance_id',
             'beneficiary_id'=>'beneficiary_id', 'client'=>'client', 'customer'=>'customer', 'wallet'=>'wallet',
             'destination_country'=>'destination_country', 'destination_currency'=>'destination_currency',
             'payout_rail'=>'payout_method', 'receiving_account_sha256'=>'current_receiving_record_sha256'] as $key=>$bindingKey) {
             if (($b[$bindingKey] ?? null) !== $s[$key]) self::deny();
         }
-        if ($payee->external_beneficiary_id !== $s['receiving_account_id']) self::deny();
+        if (C::countryBinding($b) !== C::countryBinding($s)
+            || $payee->external_beneficiary_id !== $s['receiving_account_id']) self::deny();
         return $b;
     }
 
@@ -271,7 +272,7 @@ final readonly class DynamicProductionAdmission
         $s = self::decode($g->scope);
         return ['grant_id' => $id, 'owner_id' => $g->user_id, 'provider_account_id' => $s['provider_account_id'],
             'balance_id' => $s['balance_id'], 'beneficiary_id' => $s['beneficiary_id'], 'environment' => $s['environment'],
-            'provider_origin' => $s['provider_origin'], 'destination_country' => $s['destination_country'],
+            'provider_origin' => $s['provider_origin'], ...C::countryBinding($s), 'destination_country' => $s['destination_country'],
             'destination_currency' => $s['destination_currency'], 'payout_rail' => $s['payout_rail'],
             'amount_mode' => $g->amount_mode, 'input_amount' => $g->input_amount, 'max_total_usd_debit' => $g->max_total_usd_debit,
             'expires_at' => $g->expires_at, 'state' => $disabled ? 'DISABLED' : (! $active ? 'EXPIRED' : ($c ? 'CONSUMED' : ($a ? 'AUTHORIZED' : 'PREPARED'))),

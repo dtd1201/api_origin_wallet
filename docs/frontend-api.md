@@ -103,7 +103,7 @@ Recommended deployment checklist for admin frontend:
 
 - point admin frontend to the same backend API base URL
 - add admin frontend origin to `CORS_ALLOWED_ORIGINS`
-- run `php artisan optimize:clear` after changing env values on the API server
+- use the [encrypted configuration revision workflow](encrypted-environment-deployment.md) for Production environment changes; do not clear active configuration/shared caches without an approved recovery procedure
 - verify preflight and API calls from browser devtools on the admin subdomain
 
 ## Recommended Frontend Flow
@@ -864,7 +864,7 @@ Request:
 {
   "email": "user@example.com",
   "verification_code": "123456",
-  "password": "new-secret123",
+  "password": "YOUR_EXAMPLE_PASSWORD",
   "password_confirmation": "new-secret123"
 }
 ```
@@ -1913,7 +1913,7 @@ Request:
 {
   "full_name": "Updated User",
   "status": "suspended",
-  "password": "new-secret123",
+  "password": "YOUR_EXAMPLE_PASSWORD",
   "integration_links": [
     {
       "provider_code": "AIRWALLEX",

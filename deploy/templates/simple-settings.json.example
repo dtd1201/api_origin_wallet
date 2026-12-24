@@ -1,0 +1,45 @@
+{
+  "schema": "sec06.simple.v1",
+  "enabled": false,
+  "release_root": "/var/www/origin_wallet_releases",
+  "active_release": "/var/www/origin_wallet_releases/sec06-encrypted-20261223-04",
+  "shared_storage": "/var/www/origin_wallet/storage",
+  "php_binary": "/usr/bin/php8.3",
+  "environment_cipher": "AES-256-CBC",
+  "runtime_user": "www-data",
+  "deploy_user": "deploy",
+  "confinement_backend": "mount_namespace",
+  "ram_root": "/run",
+  "state_dir": "/var/lib/origin-wallet-operator/preparation",
+  "coordination_lock": "/var/lib/origin-wallet-deploy/deployment.lock",
+  "backup_dir": "/var/backups/origin_wallet",
+  "references": [
+    "/usr/local/bin/origin-wallet-sgd-schedule",
+    "/etc/supervisor/conf.d/origin_wallet-worker.conf",
+    "/etc/php/8.3/fpm-sgd-quote-fix/pool.d/origin-wallet-sgd.conf",
+    "/etc/php/8.3/fpm-sgd-quote-fix/pool.d/origin-wallet-admin-email-mfa.conf",
+    "/etc/nginx/sites-available/REQUIRES_ACTUAL_CANONICAL_SITE_TARGET"
+  ],
+  "nginx_target": "/etc/nginx/sites-available/REQUIRES_ACTUAL_CANONICAL_SITE_TARGET",
+  "runtime_environment": {},
+  "required_config": ["app.key", "database.connections.pgsql.database", "services.nium.base_url"],
+  "http_routes": [{"method": "GET", "uri": "/api/test"}],
+  "bootstrap_review": {
+    "reviewed": false,
+    "active_identity": "REQUIRES_REVIEWED_ACTIVE_TREE_SHA256",
+    "packages": ["REQUIRES_REVIEWED_PACKAGE_SHA256"]
+  },
+  "database_validation_authorized": false,
+  "database": {
+    "host": "127.0.0.1",
+    "port": "5432",
+    "dbname": "origin_wallet",
+    "user": "origin_wallet_user",
+    "sslmode": "REQUIRES_CONFIRMED_COMPATIBLE_EXISTING_POLICY"
+  },
+  "database_policy_reviewed": false,
+  "configuration_updates": {
+    "NIUM_STANDARD_USD_SWIFT_POPULATION_ENABLED": "nium_standard_usd_swift.population_enabled",
+    "NIUM_STANDARD_USD_SWIFT_POPULATION_AUTHORIZATION_JSON": "nium_standard_usd_swift.population_authorization"
+  }
+}

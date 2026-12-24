@@ -25,12 +25,12 @@ final class DynamicVerifiedPaymentApplication
         $wallet = Balance::query()->where('user_id', $owner->id)->where('provider_id', $payee->provider_id)->where('currency','USD')->sole();
         $account = $this->accounts->assertEligibleForWallet($owner, $wallet);
         $scope = $this->scope($owner, ['provider_account_id' => $account->id, 'balance_id' => $wallet->id, 'beneficiary_id' => $payee->id,
-            'destination_country' => $payee->country_code, 'destination_currency' => $payee->currency, 'payout_rail' => $payee->payout_method]);
+            'destination_country' => $payee->destinationCountry(), 'destination_currency' => $payee->currency, 'payout_rail' => $payee->payout_method]);
         $this->gate($scope);
         // This advertises an input protocol, never fees, currency precision, entitlement or authority.
         return ['contract_version' => $scope['payout_rail'] === 'SWIFT' ? self::SWIFT_VERSION : self::VERSION, 'status' => 'PREPARATION_ONLY', 'confirmable' => false,
             'source_currency' => 'USD', 'provider_account_id' => $scope['provider_account_id'], 'balance_id' => $scope['balance_id'],
-            'beneficiary_id' => $scope['beneficiary_id'], 'destination_country' => $scope['destination_country'],
+            'beneficiary_id' => $scope['beneficiary_id'], ...C::countryBinding($scope), 'destination_country' => $scope['destination_country'],
             'destination_currency' => $scope['destination_currency'], 'payout_rail' => $scope['payout_rail'],
             'supported_amount_modes' => ['SOURCE_AMOUNT','DESTINATION_AMOUNT'], 'input_max_scale' => 8];
     }
@@ -50,7 +50,7 @@ final class DynamicVerifiedPaymentApplication
         if (C::canonical($this->scope($owner, $input)) !== $request->scope) C::refuse('dynamic_financial_terms_changed');
         return ['contract_version' => 'nium-dynamic-quote-only-v1', 'status' => 'QUOTE_ONLY',
             'financial_authority' => 'UNVERIFIED', 'confirmable' => false, 'dispatch' => 'DENIED',
-            ...array_intersect_key($scope, array_flip(['provider_account_id','balance_id','beneficiary_id','source_currency','destination_country','destination_currency','payout_rail'])),
+            ...array_intersect_key($scope, array_flip(['provider_account_id','balance_id','beneficiary_id','country_binding_version','beneficiary_country','bank_country','source_currency','destination_country','destination_currency','payout_rail'])),
             'amount_mode' => $request->mode->value, 'entered_amount' => $request->inputAmount,
             'source_amount_semantics' => 'REFERENCE_PRINCIPAL_NOT_TOTAL_DEBIT',
             'destination_amount_semantics' => 'REFERENCE_PAYOUT_NOT_RECIPIENT_NET',
@@ -86,7 +86,7 @@ final class DynamicVerifiedPaymentApplication
             $s = $request->scope; $q = $reference['quote'];
             return ['contract_version' => self::VERSION, 'status' => 'QUOTE_REFERENCE_ONLY',
                 'financial_authority' => 'UNVERIFIED', 'confirmable' => false, 'dispatch' => 'DENIED',
-                ...array_intersect_key($s, array_flip(['provider_account_id','balance_id','beneficiary_id','source_currency','destination_country','destination_currency','payout_rail'])),
+                ...array_intersect_key($s, array_flip(['provider_account_id','balance_id','beneficiary_id','country_binding_version','beneficiary_country','bank_country','source_currency','destination_country','destination_currency','payout_rail'])),
                 'amount_mode' => $request->mode->value, 'entered_amount' => $request->inputAmount,
                 'instruction' => ['purpose_code' => $instruction->purposeCode, 'source_of_funds' => $instruction->sourceOfFunds, 'comment' => $instruction->comment],
                 'quote' => ['id' => $q['id'], 'source_amount' => $q['source_reference_amount'],
@@ -168,8 +168,9 @@ final class DynamicVerifiedPaymentApplication
             'balance_id' => (int) $wallet->id, 'beneficiary_id' => (int) $payee->id, 'provider_origin' => $env->origin,
             'environment' => $env->identity, 'client' => $this->nium->clientId(), 'customer' => $account->external_customer_id,
             'wallet' => $wallet->external_account_id, 'receiving_account_id' => $payee->external_beneficiary_id,
-            'receiving_account_sha256' => DynamicReceivingAccountBinding::fingerprint($payee), 'source_currency' => 'USD',
-            'destination_country' => $payee->country_code, 'destination_currency' => $payee->currency, 'payout_rail' => $payee->payout_method];
+            ...DynamicReceivingAccountBinding::countries($payee),
+            'receiving_account_sha256' => DynamicReceivingAccountBinding::fingerprintWithCountries($payee), 'source_currency' => 'USD',
+            'destination_country' => $payee->destinationCountry(), 'destination_currency' => $payee->currency, 'payout_rail' => $payee->payout_method];
     }
 
     /** Narrow operator preparation adapter; same owned scope as customer requests. */
@@ -190,7 +191,7 @@ final class DynamicVerifiedPaymentApplication
         return ['contract_version' => $swift ? self::SWIFT_VERSION : self::VERSION, 'status' => $reviewed ? 'REVIEWED' : 'VERIFIED', 'financial_authority' => 'VERIFIED',
             'confirmable' => $reviewed, 'dispatch' => 'AUTOMATIC_AFTER_CONFIRMATION', 'authority_id' => $id, 'authority_fingerprint' => $fingerprint,
             'review_fingerprint' => $reviewed ? self::reviewFingerprint($id, $fingerprint, $d['request_sha256']) : null,
-            ...array_intersect_key($s, array_flip(['provider_account_id','balance_id','beneficiary_id','source_currency','destination_country','destination_currency','payout_rail'])),
+            ...array_intersect_key($s, array_flip(['provider_account_id','balance_id','beneficiary_id','country_binding_version','beneficiary_country','bank_country','source_currency','destination_country','destination_currency','payout_rail'])),
             'currency_scales' => $d['currency_scales'], 'amount_mode' => $t['amount_mode'], 'entered_amount' => $t['input_amount'],
             'instruction' => ['purpose_code' => $instruction->purposeCode, 'source_of_funds' => $instruction->sourceOfFunds, 'comment' => $instruction->comment],
             'instruction_fingerprint' => $t['instruction_sha256'], 'fx_requirement' => 'REQUIRED', 'financial_valid_until' => $t['valid_until'],

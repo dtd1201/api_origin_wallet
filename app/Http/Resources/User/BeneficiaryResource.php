@@ -29,7 +29,7 @@ class BeneficiaryResource extends JsonResource
                 : (strtolower((string) $this->provider?->code) === 'nium'
                     ? app(NiumBeneficiaryPayoutMethodResolver::class)->resolve($this->resource) : null),
             'edit_fields' => (object) BeneficiaryEditFields::forBeneficiary($this->resource),
-            'standard_usd_swift_admission' => $this->when($this->bank_country_code === 'BH'
+            'standard_usd_swift_admission' => $this->when(app(\App\Services\Nium\NiumStandardUsdSwiftAdmission::class)->candidate($this->resource)
                 && strtolower((string) $this->provider?->code) === 'nium',
                 fn () => app(\App\Services\Nium\NiumStandardUsdSwiftAdmission::class)->projection($this->resource)),
             'payout_admission' => $this->when(

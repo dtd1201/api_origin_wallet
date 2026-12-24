@@ -18,18 +18,17 @@ use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountLedgerReconciliationTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     protected function setUp(): void
     {
         parent::setUp();
-        config(['database.connections.nium_reconciliation_test' => ['driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true]]);
-        DB::setDefaultConnection('nium_reconciliation_test');
-        $this->artisan('migrate', ['--database' => 'nium_reconciliation_test', '--force' => true])->assertSuccessful();
         $this->configureLedgerTarget();
         config([
             'services.nium.auth' => ['mode' => 'header', 'header_name' => 'x-api-key', 'header_value' => 'test-key'],
@@ -43,7 +42,6 @@ class NiumVirtualAccountLedgerReconciliationTest extends TestCase
     {
         // Every reconciliation test, including failure paths, forbids any provider write.
         Http::assertNotSent(fn ($outgoing): bool => $outgoing->method() !== 'GET');
-        DB::purge('nium_reconciliation_test');
         parent::tearDown();
     }
 

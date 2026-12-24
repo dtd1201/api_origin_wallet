@@ -186,10 +186,10 @@ final class DynamicPayoutInstructionValidation
             || $this->nium->clientId() !== $b['client'] || $account->external_customer_id !== $b['customer']
             || $account->external_account_id !== $b['wallet'] || $wallet->external_account_id !== $b['wallet']
             || $wallet->currency !== 'USD' || $current->external_beneficiary_id !== $beneficiary->external_beneficiary_id
-            || $current->country_code !== ($b['destination_country'] ?? null)
+            || DynamicReceivingAccountBinding::matchesCountries($current, $b) === false
             || $current->currency !== ($b['destination_currency'] ?? null)
             || $current->payout_method !== ($b['payout_method'] ?? null)
-            || DynamicReceivingAccountBinding::fingerprint($current) !== ($b['current_receiving_record_sha256'] ?? null)) {
+            || DynamicReceivingAccountBinding::fingerprintForBinding($current, $b) !== ($b['current_receiving_record_sha256'] ?? null)) {
             throw new RuntimeException('dynamic_instruction_validation_binding_changed');
         }
     }

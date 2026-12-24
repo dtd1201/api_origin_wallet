@@ -1,5 +1,12 @@
 # Production Deployment
 
+For an existing encrypted-environment installation, use the
+[SEC04 deployment workflow](docs/encrypted-environment-deployment.md). The
+first-install commands below are not a release procedure. Do not run Composer,
+key generation, cache clearing, migrations or seeding against the active release
+without separate authorization and a valid configuration recovery procedure.
+Preserve the existing scheduler flock and shared-storage parent.
+
 This project is a Laravel 12 API for wallet onboarding, provider integrations, quotes, transfers, and webhooks.
 
 ## Recommended stack

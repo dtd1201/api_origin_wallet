@@ -162,11 +162,11 @@ final class NiumDynamicCustomerCapabilityTest extends TestCase
         $this->assertFalse($result['confirmable']);
     }
 
-    public function test_split_country_cross_currency_execution_remains_unsupported(): void
+    public function test_split_country_cross_currency_requires_verified_financial_authority(): void
     {
         $result = NiumDynamicBeneficiaryOptions::paymentClassification('SGD', 'HK', 'SG');
-        $this->assertSame('SPLIT_COUNTRY_NOT_SUPPORTED', $result['dynamic_readiness']);
-        $this->assertFalse($result['requires_verified_quote_review_confirmation']);
+        $this->assertSame('FINANCIAL_VALIDATION_REQUIRED', $result['dynamic_readiness']);
+        $this->assertTrue($result['requires_verified_quote_review_confirmation']);
         $this->assertFalse($result['payment_authorized']);
     }
 }

@@ -18,21 +18,17 @@ use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountSafetyLedgerTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     protected function setUp(): void
     {
         parent::setUp();
-        // Separate fresh in-memory schema per test, without a surrounding test transaction.
-        config(['database.connections.nium_ledger_unit' => [
-            'driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true,
-        ]]);
-        DB::setDefaultConnection('nium_ledger_unit');
-        $this->artisan('migrate', ['--database' => 'nium_ledger_unit', '--force' => true])->assertSuccessful();
         $this->configureLedgerTarget();
         Http::preventStrayRequests();
     }
@@ -40,7 +36,6 @@ class NiumVirtualAccountSafetyLedgerTest extends TestCase
     protected function tearDown(): void
     {
         Http::assertNothingSent();
-        DB::purge('nium_ledger_unit');
         parent::tearDown();
     }
 
@@ -281,8 +276,20 @@ class NiumVirtualAccountSafetyLedgerTest extends TestCase
         $ledger = new NiumVirtualAccountSafetyLedger;
         $request = $ledger->prepare($account, 'malformed-payment-id', $identity);
         $ledger->consumeDispatchAuthorization($request, 0);
-        $evidence = $this->ledgerResponseEvidence($request, $response, $status);
+        $evidence = $this->ledgerResponseEvidence($request, $response, $status, currentCapture: true);
         $rawResponse = $evidence->niumExchangeEvidence->raw_response_body;
+
+        $projection = $evidence->fresh()->response_body;
+        $this->assertSame($status, $projection['http_status']);
+        $this->assertTrue($projection['response_received']);
+        $this->assertFalse($projection['no_response_received']);
+        $this->assertArrayNotHasKey('uniquePaymentId', $projection);
+        $this->assertStringNotContainsString('\\u0000', json_encode($projection, JSON_THROW_ON_ERROR));
+        $this->assertSame(json_encode($response, JSON_THROW_ON_ERROR), $rawResponse);
+        $this->assertSame(hash('sha256', $rawResponse), $evidence->niumExchangeEvidence->response_body_sha256);
+        $this->assertSame(strlen($rawResponse), $evidence->niumExchangeEvidence->response_byte_length);
+        $this->assertTrue($evidence->niumExchangeEvidence->response_received);
+        $this->assertSame('https://nium.test'.$identity->snapshot()['endpoint'], $evidence->niumExchangeEvidence->assignment_target);
 
         $unresolved = $ledger->resolveFromPostEvidence($request, 1, $evidence);
 

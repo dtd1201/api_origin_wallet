@@ -1,5 +1,13 @@
 # NIUM VA Production release and runtime cutover
 
+**SEC04 supersedes the operational command blocks for encrypted installations.**
+The in-place Git/Composer steps, plaintext `.env` helper, broad permissions,
+cache-clear sequence and whole-host service masks below must not be executed as
+the current deployment procedure. Use [encrypted environment deployment](encrypted-environment-deployment.md),
+preserving current approved admission/pause/authorization values and the financial
+safety contracts described here. Never clear active configuration or run active
+Composer without an approved valid-configuration recovery procedure.
+
 **NO-GO for activation until tests pass and operators verify the runtime cutover.**
 No tests, deployments, migrations, Production changes or NIUM requests were run
 while preparing this release. Baseline `45c1f75` already contains the legacy

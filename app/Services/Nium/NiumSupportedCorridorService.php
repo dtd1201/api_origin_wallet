@@ -88,7 +88,12 @@ final class NiumSupportedCorridorService
                     }
 
                     $data = $response->json();
-                    if ($standard) ExactProviderJson::decode($response->body());
+                    if ($standard) {
+                        ExactProviderJson::decode($response->body());
+                        if (array_key_exists('clientHashId', $data) && $data['clientHashId'] !== $this->niumService->clientId()) {
+                            throw new RuntimeException('Nium client corridor scope mismatch.');
+                        }
+                    }
 
                     return $data;
                 };
@@ -119,7 +124,7 @@ final class NiumSupportedCorridorService
 
         unset($criteria['page'], $criteria['size'], $criteria['order']);
 
-        $match = collect($corridors)->first(function ($corridor) use ($criteria): bool {
+        $matchesCriteria = function ($corridor) use ($criteria): bool {
             if (! is_array($corridor)) {
                 return false;
             }
@@ -131,7 +136,21 @@ final class NiumSupportedCorridorService
             }
 
             return true;
-        });
+        };
+
+        if ($standard) {
+            $matches = collect($corridors)->filter($matchesCriteria);
+            // Do not let provider row order choose between contradictory capabilities.
+            $canonical = static function (array $row) use (&$canonical): array {
+                if (! array_is_list($row)) ksort($row);
+                return array_map(static fn ($value) => is_array($value) ? $canonical($value) : $value, $row);
+            };
+            $meanings = $matches->map(fn (array $row) => json_encode($canonical($row), JSON_THROW_ON_ERROR))->unique();
+            if ($meanings->count() > 1) throw new RuntimeException('Nium client corridor capabilities are ambiguous.');
+            $match = $matches->first();
+        } else {
+            $match = collect($corridors)->first($matchesCriteria);
+        }
 
         if (! is_array($match)) {
             throw new NiumUnsupportedBeneficiaryCorridor('The Nium beneficiary corridor, payout method, or account type is not supported.');

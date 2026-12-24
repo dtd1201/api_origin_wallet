@@ -3,7 +3,9 @@
 namespace App\Services\Nium;
 
 use App\Services\Wallet\Concurrency\OwnerFirst;
+use App\Models\Balance;
 use App\Models\FxQuote;
+use App\Services\Nium\DynamicConfirmation\SharedWalletWireCapacity;
 use App\Models\IntegrationProvider;
 use App\Models\Transfer;
 use App\Models\UserProviderAccount;
@@ -31,6 +33,31 @@ class NiumTransferService implements PreparedTransferStatusProvider
     public function submitTransfer(IntegrationProvider $provider, Transfer $transfer): Transfer
     {
         OwnerFirst::outside();
+        // USD is the shared Standard/Dynamic inventory. Other source currencies
+        // retain their existing execution contract.
+        if ($transfer->source_currency !== 'USD') return $this->submitWithCapacity($provider, $transfer);
+        try {
+            $identifiers = $this->providerAccountIdentifiers($transfer);
+            $wallet = Balance::query()->where('user_id', $transfer->user_id)->where('provider_id', $provider->id)
+                ->where('external_account_id', $identifiers['wallet'])->where('currency', 'USD')->sole();
+        } catch (Throwable $e) { throw new NiumSubmissionPreflightException($e); }
+        // Errors before the durable claim are preflight failures. Errors afterwards
+        // preserve submitting/unknown and the original reservation for recovery.
+        $entered = false;
+        try {
+            return app(SharedWalletWireCapacity::class)->run($wallet, null, function () use ($provider, $transfer, &$entered): Transfer {
+                $entered = true;
+                return $this->submitWithCapacity($provider, $transfer);
+            });
+        } catch (Throwable $e) {
+            if (! $entered) throw new NiumSubmissionPreflightException($e);
+            throw $e;
+        }
+    }
+
+    private function submitWithCapacity(IntegrationProvider $provider, Transfer $transfer): Transfer
+    {
+        OwnerFirst::outside();
         try {
             [$transfer, $payload, $providerIdentifiers] = $this->prepareSubmission($provider, $transfer);
         } catch (Throwable $exception) {
@@ -54,10 +81,16 @@ class NiumTransferService implements PreparedTransferStatusProvider
                 relatedTransferId: $transfer->id,
                 operation: 'transfer_money',
                 externalReference: $transfer->provider_operation_key,
-                beforeDispatch: (NiumTransferReviewService::applies($transfer)
-                    || strtoupper($transfer->beneficiary->destinationCountry()) !== strtoupper((string) $transfer->beneficiary->country_code)) ? function ($outgoing) use ($transfer, $payload, $providerIdentifiers): void {
+                beforeDispatch: function ($outgoing) use ($transfer, $payload, $providerIdentifiers): void {
                     try {
+                        if ($transfer->source_currency === 'USD') {
+                            SharedWalletWireCapacity::assertStarted((int) $transfer->provider_id, $providerIdentifiers['wallet']);
+                        }
+                        if (! NiumTransferReviewService::applies($transfer)
+                            && ! array_key_exists(NiumStandardUsdSwiftAdmission::KEY, (array) $transfer->raw_data)
+                            && $transfer->beneficiary->country_code === 'HK' && $transfer->beneficiary->destinationCountry() === 'HK') return;
                         $current = $transfer->fresh(['provider', 'user', 'beneficiary', 'fxQuote']);
+                        app(\App\Services\Wallet\TransferApprovalService::class)->ensureApprovedForSubmission($current);
                         if (NiumTransferReviewService::applies($transfer)) {
                             app(NiumTransferReviewService::class)->assertAccepted($current);
                         } else {
@@ -81,7 +114,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
                     } catch (RuntimeException $exception) {
                         throw new NiumPayoutPreDispatchException($exception->getMessage(), previous: $exception);
                     }
-                } : null,
+                },
             );
         } catch (NiumRemittanceDispatchHeldException $exception) {
             $exception->noWireOperationKey = $transfer->provider_operation_key;
@@ -254,7 +287,7 @@ class NiumTransferService implements PreparedTransferStatusProvider
 
             $providerIdentifiers = $this->providerAccountIdentifiers($locked);
             IntegrationProvider::query()->whereKey($locked->provider_id)->lock('for key share')->firstOrFail();
-            \App\Models\Balance::query()->where('user_id', $locked->user_id)->where('provider_id', $locked->provider_id)
+            $wallet = Balance::query()->where('user_id', $locked->user_id)->where('provider_id', $locked->provider_id)
                 ->where('external_account_id', $providerIdentifiers['wallet'])->where('currency', strtoupper($locked->source_currency))
                 ->lockForUpdate()->firstOrFail();
             if ($preparedFxQuote !== null) {
@@ -268,6 +301,9 @@ class NiumTransferService implements PreparedTransferStatusProvider
             }
             app(LedgerService::class)->assertTransferReserved($locked, $providerIdentifiers['wallet']);
             $payload = $this->buildTransferPayload($locked, $authoritativePurposeCodes);
+            if ($locked->source_currency === 'USD') {
+                SharedWalletWireCapacity::consume($wallet, (string) $locked->source_amount, 'transfer', (string) $locked->id);
+            }
 
             if (! $locked->update([
                 'provider_operation_key' => $locked->provider_operation_key ?: 'nium-'.Str::uuid()->toString(),

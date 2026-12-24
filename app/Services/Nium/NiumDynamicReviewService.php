@@ -56,7 +56,7 @@ final class NiumDynamicReviewService
         $reasons = [...$registered['reason_codes'], ...($discovery['provider_listing']['status'] === 'LISTED'
             ? [] : $discovery['provider_listing']['reason_codes']), ...$discovery['client_catalogue']['reason_codes']];
         foreach ($discovery['provider_listing']['corridors'] as $tuple) {
-            if ($beneficiary->country_code === $tuple['destination_country'] && $beneficiary->currency === $tuple['destination_currency']
+            if ($beneficiary->destinationCountry() === $tuple['destination_country'] && $beneficiary->currency === $tuple['destination_currency']
                 && $beneficiary->payout_method === $tuple['payout_method']) $reasons = [...$reasons, ...$tuple['reason_codes']];
         }
         $options = null;
@@ -93,7 +93,7 @@ final class NiumDynamicReviewService
         $corridors = [];
         foreach ($discovery['provider_listing']['corridors'] as $tuple) {
             $ids = DynamicReceivingAccountBinding::candidateIds($variants, $tuple, (string) $user->id, (string) $beneficiary->provider_id);
-            $selected = $beneficiary->country_code === $tuple['destination_country']
+            $selected = $beneficiary->destinationCountry() === $tuple['destination_country']
                 && $beneficiary->currency === $tuple['destination_currency'] && $beneficiary->payout_method === $tuple['payout_method'];
             $pricing = $this->financial->unavailableReasons(new Beneficiary([
                 'country_code' => $tuple['destination_country'], 'currency' => $tuple['destination_currency'],
@@ -109,7 +109,8 @@ final class NiumDynamicReviewService
 
         return ['provider_listing' => $discovery['provider_listing'], 'client_catalogue' => $discovery['client_catalogue'],
             'discovered_corridors' => $corridors,
-            'receiving_account' => ['beneficiary_id' => $beneficiary->id, 'destination_country' => $beneficiary->country_code,
+            'receiving_account' => ['beneficiary_id' => $beneficiary->id, ...DynamicReceivingAccountBinding::countries($beneficiary),
+                'destination_country' => $beneficiary->destinationCountry(),
                 'destination_currency' => $beneficiary->currency, 'payout_method' => $beneficiary->payout_method,
                 'status' => $registered['reason_codes'] === [] ? 'VERIFIED' : 'UNAVAILABLE'],
             'funding_binding' => ['provider_account_id' => $account->id, 'balance_id' => $wallet->id, 'source_currency' => 'USD'],

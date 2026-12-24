@@ -486,6 +486,13 @@ Schedule::command('kyc:dispatch-notifications')
     ->onOneServer()
     ->withoutOverlapping(5);
 
+if ((bool) config('nium_va_discovery.enabled', false)) {
+    Schedule::command('nium:discover-virtual-accounts --scheduled --apply')
+        ->everyTenMinutes()
+        ->onOneServer()
+        ->withoutOverlapping(30);
+}
+
 if ((bool) config('services.nium.wallet_data_sync_enabled', false)) {
     Schedule::command('nium:sync-wallet-data')
         ->everyTenMinutes()

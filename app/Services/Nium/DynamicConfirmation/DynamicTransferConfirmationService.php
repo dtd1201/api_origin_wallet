@@ -99,6 +99,7 @@ final class DynamicTransferConfirmationService
                 throw new RuntimeException('dynamic_authoritative_financial_terms_unavailable');
             }
             $amount = DynamicReservationLedger::storage($debit->amount->value, true);
+            $this->ledger->assertAvailableForReservation($wallet, $amount);
             $corridor = $confirmed->context->corridor;
             $quoteKey = NiumDynamicIntent::quoteConsumptionKey((int) $provider->id, $corridor->environment,
                 $corridor->client, $corridor->customer, $confirmed->quote->id);
@@ -236,7 +237,6 @@ final class DynamicTransferConfirmationService
             || ! DynamicAccountEligibility::permitsAuxiliaryObservations($r->account->compliance_status, $r->account->odd_status)
             || $r->account->reconciliation_status !== 'reconciled' || $r->account->security_conflict_at !== null
             || $r->account->customer_id_verified_at === null || $r->account->wallet_id_verified_at === null
-            || strtoupper($r->beneficiary->destinationCountry()) !== strtoupper((string) $r->beneficiary->country_code)
             || ! in_array($r->beneficiary->status, ['active', 'approved', 'verified'], true)
             || ! is_string($r->beneficiary->external_beneficiary_id) || $r->beneficiary->external_beneficiary_id === ''
             || ! is_string($r->wallet->external_account_id) || $r->wallet->external_account_id === ''
@@ -412,6 +412,7 @@ final class DynamicTransferConfirmationService
             || $c->customer !== $r->account->external_customer_id || $c->account !== $r->account->external_account_id
             || $c->fundingWallet !== $r->wallet->external_account_id || $c->sourceCurrency !== $r->wallet->currency
             || $c->destinationCurrency !== $r->beneficiary->currency || $c->destinationCountry !== $r->beneficiary->country_code
+            || $r->beneficiary->destinationCountry() !== $r->beneficiary->country_code
             || $c->payoutMethod !== $r->beneficiary->payout_method
             || $c->customerType !== match ($r->kyc->applicant_type) {
                 'individual' => 'INDIVIDUAL', 'business' => 'CORPORATE', default => null,
@@ -497,11 +498,11 @@ final class DynamicTransferConfirmationService
         if ($evidence->validUntil <= $finalAt) {
             throw new RuntimeException('dynamic_execution_evidence_expired');
         }
-        $balance = DynamicProviderBalance::normalize($wallet->raw_data['provider_available_balance'] ?? null,
+        DynamicProviderBalance::normalize($wallet->raw_data['provider_available_balance'] ?? null,
             'dynamic_execution_provider_funds_unavailable');
-        if (\Brick\Math\BigDecimal::of($balance)
-            ->isLessThan(DynamicReservationLedger::storage((string) $wallet->reserved_balance))) {
-            throw new RuntimeException('dynamic_execution_provider_funds_unavailable');
-        }
+        $reservation = NiumDynamicReservation::query()->where('intent_id', $intent->id)->sole();
+        SharedWalletFundsPolicy::assertReserved($wallet, (string) $intent->total_debit,
+            'nium_dynamic_reservation', $reservation->id,
+            refusal: 'dynamic_execution_provider_funds_unavailable');
     }
 }

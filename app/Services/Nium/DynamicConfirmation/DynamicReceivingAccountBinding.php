@@ -25,7 +25,7 @@ final class DynamicReceivingAccountBinding
         return is_string($beneficiary->external_beneficiary_id) && trim($beneficiary->external_beneficiary_id) !== ''
             && $beneficiary->external_beneficiary_id === trim($beneficiary->external_beneficiary_id)
             && in_array($beneficiary->status, ['active', 'approved', 'verified'], true)
-            && $beneficiary->country_code === ($tuple['destination_country'] ?? null)
+            && $beneficiary->destinationCountry() === ($tuple['destination_country'] ?? null)
             && $beneficiary->currency === ($tuple['destination_currency'] ?? null)
             && $beneficiary->payout_method === ($tuple['payout_method'] ?? null);
     }
@@ -46,6 +46,40 @@ final class DynamicReceivingAccountBinding
         $binding['provider_details'] = self::canonical($beneficiary->raw_data);
 
         return hash('sha256', json_encode($binding, JSON_THROW_ON_ERROR));
+    }
+
+    /** New Standard and Dynamic instructions bind both facts; V1 stays byte-compatible. */
+    public static function fingerprintWithCountries(Beneficiary $beneficiary): string
+    {
+        return hash('sha256', json_encode(['version' => 'nium-receiving-account-countries-v2',
+            'record_sha256' => self::fingerprint($beneficiary),
+            'beneficiary_country' => $beneficiary->country_code,
+            'bank_country' => $beneficiary->bank_country_code,
+            'destination_country' => $beneficiary->destinationCountry()], JSON_THROW_ON_ERROR));
+    }
+
+    public static function countries(Beneficiary $beneficiary): array
+    {
+        return ['country_binding_version' => 2, 'beneficiary_country' => $beneficiary->country_code,
+            'bank_country' => $beneficiary->bank_country_code];
+    }
+
+    public static function fingerprintForBinding(Beneficiary $beneficiary, array $binding): string
+    {
+        return \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($binding) === []
+            ? self::fingerprint($beneficiary) : self::fingerprintWithCountries($beneficiary);
+    }
+
+    public static function matchesCountries(Beneficiary $beneficiary, array $binding): bool
+    {
+        $countries = \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($binding);
+        if ($countries === []) {
+            // Historical scopes meant one country. Never reinterpret them as split-country authority.
+            return $beneficiary->country_code === ($binding['destination_country'] ?? null)
+                && $beneficiary->destinationCountry() === $beneficiary->country_code;
+        }
+        return $countries === \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::canonical(self::countries($beneficiary))
+            && $beneficiary->destinationCountry() === $binding['destination_country'];
     }
 
     private static function canonical(mixed $value): mixed

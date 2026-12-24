@@ -96,7 +96,8 @@ final class NiumDynamicPayoutController extends Controller
         catch (Throwable) { $verified = null; }
         return $this->json(['verified_preparation' => $verified, 'beneficiary' => [
             'id' => $beneficiary->id, 'name' => $beneficiary->company_name ?: $beneficiary->full_name,
-            'country_code' => $beneficiary->country_code, 'currency' => $beneficiary->currency,
+            'country_code' => $beneficiary->country_code, 'bank_country_code' => $beneficiary->bank_country_code,
+            'destination_country_code' => $beneficiary->destinationCountry(), 'currency' => $beneficiary->currency,
         ], 'financial_preparation' => $preparationOptions,
             'status' => $available ? 'QUOTE_REFERENCE_ONLY' : 'UNAVAILABLE', 'dynamic_available' => $available, 'source_currency' => 'USD',
             'payout_rail' => $beneficiary->payout_method,
@@ -109,7 +110,7 @@ final class NiumDynamicPayoutController extends Controller
             'financial_authorization' => $availability['financial_authorization'] ?? 'UNAVAILABLE',
             'executable_amount_modes' => [], 'requires_instruction_validation' => true,
             // Authenticated options allow quoting, never confirmation or dispatch by themselves.
-            'supported_corridors' => $available ? [['destination_country' => $beneficiary->country_code,
+            'supported_corridors' => $available ? [['destination_country' => $beneficiary->destinationCountry(),
                 'destination_currency' => $beneficiary->currency, 'payout_method' => $beneficiary->payout_method]] : [],
             'destination_currencies' => $available ? [$beneficiary->currency] : [],
             'eligible_payout_rails' => $available ? [$beneficiary->payout_method] : [],

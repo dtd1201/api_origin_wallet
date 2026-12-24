@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Models\ApiToken;
 use App\Models\IntegrationProvider;
 use App\Models\NiumVirtualAccount;
 use App\Models\NiumVirtualAccountDetail;
@@ -18,23 +17,18 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountOperationApiTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     protected function setUp(): void
     {
         parent::setUp();
 
-        // A private, migrated database preserves all triggers without a test-wide
-        // transaction: the ledger requires independent top-level durable commits.
-        config(['database.connections.nium_operation_api_test' => [
-            'driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true,
-        ]]);
-        DB::setDefaultConnection('nium_operation_api_test');
-        $this->artisan('migrate', ['--database' => 'nium_operation_api_test', '--force' => true])->assertSuccessful();
         $this->configureLedgerTarget();
         config([
             'services.nium.auth' => ['mode' => 'header', 'header_name' => 'x-api-key', 'header_value' => 'synthetic-api-key'],
@@ -47,12 +41,6 @@ class NiumVirtualAccountOperationApiTest extends TestCase
         $this->freezeTime();
         Http::preventStrayRequests();
         Http::fake();
-    }
-
-    protected function tearDown(): void
-    {
-        DB::purge('nium_operation_api_test');
-        parent::tearDown();
     }
 
     #[DataProvider('unresolvedStates')]
@@ -622,7 +610,7 @@ class NiumVirtualAccountOperationApiTest extends TestCase
     private function authenticate(User $user): void
     {
         $plainToken = Str::random(80);
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $user->id, 'name' => 'operation-api-test', 'token_hash' => hash('sha256', $plainToken),
             'last_used_at' => now(), 'expires_at' => now()->addDay(),
         ]);

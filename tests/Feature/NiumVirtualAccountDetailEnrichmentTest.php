@@ -25,20 +25,18 @@ use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountDetailEnrichmentTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     protected function setUp(): void
     {
         parent::setUp();
-        config(['database.connections.nium_enrichment_test' => [
-            'driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true,
-        ], 'queue.default' => 'sync']);
-        DB::setDefaultConnection('nium_enrichment_test');
-        $this->artisan('migrate', ['--database' => 'nium_enrichment_test', '--force' => true])->assertSuccessful();
+        config(['queue.default' => 'sync']);
         $this->configureLedgerTarget();
         config([
             'services.nium.payment_ids_endpoint' => '/api/v2/client/{clientHashId}/customer/{customerHashId}/wallet/{walletHashId}/paymentIds',
@@ -53,7 +51,6 @@ class NiumVirtualAccountDetailEnrichmentTest extends TestCase
     protected function tearDown(): void
     {
         Http::assertNotSent(fn (Request $request): bool => $request->method() !== 'GET');
-        DB::purge('nium_enrichment_test');
         parent::tearDown();
     }
 
@@ -494,49 +491,63 @@ class NiumVirtualAccountDetailEnrichmentTest extends TestCase
 
     public function test_production_v1_detail_recovery_uses_only_v2_get_while_allocation_is_disabled_and_paused(): void
     {
-        app()->instance('env', 'production');
-        config([
+        $originalEnvironment = app()->environment();
+        $overrides = [
             'services.nium.va_single_dispatch.production_admission_enabled' => false,
             'services.nium.va_single_dispatch.allocation_paused' => true,
             'services.nium.va_single_dispatch.enabled' => false,
             'services.nium.va_single_dispatch.old_workers_fenced' => false,
-        ]);
-        $account = $this->ledgerAccount();
-        $ledger = app(NiumVirtualAccountSafetyLedger::class);
-        $request = $ledger->prepare($account, 'production-read-recovery', NiumVirtualAccountRequestIdentity::forAccount(
-            $account, ['currencyCode' => 'USD', 'accountCategory' => 'SELF_FUNDING_ACCOUNT', 'bankName' => 'JPM_SG'], 'v1', 'WIRES',
-        ));
-        $ledger->consumeDispatchAuthorization($request, 0);
-        [$va, $task, $request] = $this->resolve($request->fresh());
-        $assignment = $request->fresh()->getAttributes();
-        $operation = $request->operation()->firstOrFail()->getAttributes();
-        $owner = $va->fresh()->getAttributes();
-        $this->assertSame(1, DB::table('jobs')->where('queue', Service::QUEUE)->count());
+        ];
+        $originalConfig = config()->getMany(array_keys($overrides));
+        try {
+            app()->instance('env', 'production');
+            config($overrides);
+            $account = $this->ledgerAccount();
+            $ledger = app(NiumVirtualAccountSafetyLedger::class);
+            $request = $ledger->prepare($account, 'production-read-recovery', NiumVirtualAccountRequestIdentity::forAccount(
+                $account, ['currencyCode' => 'USD', 'accountCategory' => 'SELF_FUNDING_ACCOUNT', 'bankName' => 'JPM_SG'], 'v1', 'WIRES',
+            ));
+            $ledger->consumeDispatchAuthorization($request, 0);
+            [$va, $task, $request] = $this->resolve($request->fresh());
+            $assignment = $request->fresh()->getAttributes();
+            $operation = $request->operation()->firstOrFail()->getAttributes();
+            $owner = $va->fresh()->getAttributes();
+            $this->assertSame(1, DB::table('jobs')->where('queue', Service::QUEUE)->count());
 
-        // Simulate lost queue delivery; recovery may replace only that read-only delivery.
-        DB::table('jobs')->delete();
-        $task->update(['delivery_until' => null]);
-        $this->assertSame(1, app(Service::class)->recover(100, $request->operation_id));
-        $this->fake(function (Request $outgoing) use ($account, $va) {
-            $this->assertSame('GET', $outgoing->method());
-            $this->assertStringStartsWith('https://nium.test/api/v2/client/'.config('services.nium.client_id')
-                .'/customer/'.$account->external_customer_id.'/wallet/'.$account->external_account_id.'/paymentIds?', $outgoing->url());
+            // Simulate lost queue delivery; recovery may replace only that read-only delivery.
+            DB::table('jobs')->delete();
+            $task->update(['delivery_until' => null]);
+            $this->assertSame(1, app(Service::class)->recover(100, $request->operation_id));
+            $this->fake(function (Request $outgoing) use ($account, $va, $overrides) {
+                $this->assertTrue(app()->environment('production'));
+                $this->assertSame($overrides, config()->getMany(array_keys($overrides)));
+                $this->assertSame('GET', $outgoing->method());
+                $this->assertStringStartsWith('https://nium.test/api/v2/client/'.config('services.nium.client_id')
+                    .'/customer/'.$account->external_customer_id.'/wallet/'.$account->external_account_id.'/paymentIds?', $outgoing->url());
 
-            return Http::response($this->payload($va, ['bankName' => 'JPM_SG']));
-        });
-        $queue = new DatabaseQueue(DB::connection(), 'jobs', Service::QUEUE, 90, false);
-        $queue->setContainer(app());
-        $job = $queue->pop(Service::QUEUE);
-        $this->assertNotNull($job);
-        $job->fire();
-        $job->delete();
-        $this->assertSame('complete', $task->fresh()->state);
-        $this->assertSame(1, $va->detail()->count());
-        $this->assertSame($assignment, $request->fresh()->getAttributes());
-        $this->assertSame($operation, $request->operation()->firstOrFail()->getAttributes());
-        $this->assertSame($owner, $va->fresh()->getAttributes());
-        $this->assertSame(1, $request->dispatchAttempt()->count());
-        Http::assertSentCount(1);
+                return Http::response($this->payload($va, ['bankName' => 'JPM_SG']));
+            });
+            $queue = new DatabaseQueue(DB::connection(), 'jobs', Service::QUEUE, 90, false);
+            $queue->setContainer(app());
+            $job = $queue->pop(Service::QUEUE);
+            $this->assertNotNull($job);
+            $job->fire();
+            $job->delete();
+            $this->assertSame('complete', $task->fresh()->state);
+            $this->assertSame(1, $va->detail()->count());
+            $this->assertSame($assignment, $request->fresh()->getAttributes());
+            $this->assertSame($operation, $request->operation()->firstOrFail()->getAttributes());
+            $this->assertSame($owner, $va->fresh()->getAttributes());
+            $this->assertSame(1, $request->dispatchAttempt()->count());
+            Http::assertSentCount(1);
+        } finally {
+            // Assertions and worker exceptions must not leak Production mode
+            // into the guarded disposable PostgreSQL teardown.
+            config($originalConfig);
+            app()->instance('env', $originalEnvironment);
+        }
+        $this->assertSame($originalEnvironment, app()->environment());
+        $this->assertSame($originalConfig, config()->getMany(array_keys($overrides)));
     }
 
     public function test_legacy_sync_remains_direct_read_only_and_does_not_create_tasks(): void

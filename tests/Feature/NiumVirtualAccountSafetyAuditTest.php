@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Models\ApiToken;
 use App\Models\IntegrationProvider;
 use App\Models\NiumVirtualAccount;
 use App\Models\NiumVirtualAccountOperation;
@@ -19,26 +18,19 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use RuntimeException;
+use Tests\Concerns\CreatesNiumVirtualAccountApiTokens;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountSafetyAuditTest extends TestCase
 {
+    use Bf36DisposablePostgres;
+    use CreatesNiumVirtualAccountApiTokens;
+
     protected function setUp(): void
     {
         parent::setUp();
-        // Receipt claims must commit independently, outside a test-wide transaction.
-        config(['database.connections.nium_legacy_webhook_test' => [
-            'driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true,
-        ]]);
-        DB::setDefaultConnection('nium_legacy_webhook_test');
-        $this->artisan('migrate', ['--database' => 'nium_legacy_webhook_test', '--force' => true])->assertSuccessful();
         Http::preventStrayRequests();
-    }
-
-    protected function tearDown(): void
-    {
-        DB::purge('nium_legacy_webhook_test');
-        parent::tearDown();
     }
 
     public function test_two_intentional_usd_assignments_persist_distinct_payment_ids(): void
@@ -293,13 +285,16 @@ class NiumVirtualAccountSafetyAuditTest extends TestCase
     {
         [, , $account] = $this->eligibleAccount();
         $postCount = 0;
-        DB::statement(<<<'SQL'
-            CREATE TRIGGER fail_nium_va_evidence
-            BEFORE INSERT ON api_request_logs
-            WHEN NEW.request_method = 'POST'
+        DB::unprepared(<<<'SQL'
+            CREATE FUNCTION fail_nium_va_evidence_insert() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-                SELECT RAISE(ABORT, 'synthetic evidence persistence failure');
-            END
+                IF NEW.request_method = 'POST' THEN
+                    RAISE EXCEPTION 'synthetic evidence persistence failure';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fail_nium_va_evidence BEFORE INSERT ON api_request_logs
+            FOR EACH ROW EXECUTE FUNCTION fail_nium_va_evidence_insert();
         SQL);
         Http::fake(function (ClientRequest $request) use (&$postCount) {
             if ($request->method() === 'GET') {
@@ -768,7 +763,7 @@ class NiumVirtualAccountSafetyAuditTest extends TestCase
     {
         $plainToken = Str::random(80);
 
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $user->id,
             'name' => 'test-token',
             'token_hash' => hash('sha256', $plainToken),

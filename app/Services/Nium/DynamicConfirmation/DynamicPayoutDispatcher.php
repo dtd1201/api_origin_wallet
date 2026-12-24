@@ -30,6 +30,19 @@ final class DynamicPayoutDispatcher
         OwnerFirst::outside();
         if ($this->isV2($id)) { $this->v2Executor()->dispatch($id, $this); return; }
         DynamicPayoutGate::assertDispatchEnabled();
+        $pending = NiumDynamicPayoutOutbox::query()->findOrFail($id);
+        if ($pending->state !== 'held' || $pending->attempts !== 0) return;
+        $intent = NiumDynamicIntent::query()->findOrFail($pending->intent_id);
+        try {
+            app(SharedWalletWireCapacity::class)->run(Balance::query()->findOrFail($intent->balance_id), $intent->id,
+                fn () => $this->dispatchWithCapacity($id));
+        } catch (RuntimeException $e) {
+            if ($e->getMessage() !== 'dynamic_wallet_has_unresolved_payout') throw $e;
+        }
+    }
+
+    private function dispatchWithCapacity(string $id): void
+    {
         try {
             $pending = NiumDynamicPayoutOutbox::query()->findOrFail($id);
             if ($pending->state !== 'held' || $pending->attempts !== 0) return;
@@ -124,6 +137,8 @@ final class DynamicPayoutDispatcher
             if ($outbox->request_json !== DynamicPayoutRequest::json($intent, $outbox->operation_key)) {
                 throw new RuntimeException('dynamic_payout_request_changed');
             }
+            SharedWalletWireCapacity::consume(Balance::query()->lockForUpdate()->findOrFail($intent->balance_id),
+                (string) $intent->total_debit, 'nium_dynamic_reservation', $reservation->id);
             DynamicPayoutDispatcher::persist($outbox->forceFill(['attempts' => 1, 'submission_started_at' => now(),
                 'next_reconciliation_at' => now()->addSeconds(120)]));
         });

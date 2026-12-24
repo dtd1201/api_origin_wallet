@@ -18,10 +18,12 @@ use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountV1AdapterTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     private const BODY = ['accountCategory' => 'SELF_FUNDING_ACCOUNT', 'bankName' => 'JPM_SG', 'currencyCode' => 'USD'];
@@ -29,9 +31,6 @@ class NiumVirtualAccountV1AdapterTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        config(['database.connections.nium_v1_test' => ['driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true]]);
-        DB::setDefaultConnection('nium_v1_test');
-        $this->artisan('migrate', ['--database' => 'nium_v1_test', '--force' => true])->assertSuccessful();
         $this->configureLedgerTarget();
         config([
             'services.nium.auth' => ['mode' => 'header', 'header_name' => 'x-api-key', 'header_value' => 'test-key'],
@@ -45,7 +44,8 @@ class NiumVirtualAccountV1AdapterTest extends TestCase
 
     protected function tearDown(): void
     {
-        DB::purge('nium_v1_test');
+        // Restore the test-only environment switch before the guarded BF36 cleanup.
+        $this->app->instance('env', 'testing');
         parent::tearDown();
     }
 

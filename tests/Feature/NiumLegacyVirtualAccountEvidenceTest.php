@@ -21,21 +21,18 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\CreatesNiumLegacyVirtualAccountEvidence;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumLegacyVirtualAccountEvidenceTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumLegacyVirtualAccountEvidence;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     protected function setUp(): void
     {
         parent::setUp();
-        config(['database.connections.nium_legacy_evidence_test' => [
-            'driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true,
-        ]]);
-        DB::setDefaultConnection('nium_legacy_evidence_test');
-        $this->artisan('migrate', ['--database' => 'nium_legacy_evidence_test', '--force' => true])->assertSuccessful();
         $this->configureLedgerTarget();
         config(['services.nium.auth' => ['mode' => 'header', 'header_name' => 'x-api-key', 'header_value' => 'fake'],
             'services.nium.webhook.static_header_name' => 'x-partner-key',
@@ -43,12 +40,6 @@ class NiumLegacyVirtualAccountEvidenceTest extends TestCase
             'services.nium.va_single_dispatch.enabled' => false,
             'services.nium.va_single_dispatch.allocation_paused' => false]);
         Http::preventStrayRequests();
-    }
-
-    protected function tearDown(): void
-    {
-        DB::purge('nium_legacy_evidence_test');
-        parent::tearDown();
     }
 
     public function test_exact_linked_historical_post_establishes_original_target_without_a_snapshot(): void

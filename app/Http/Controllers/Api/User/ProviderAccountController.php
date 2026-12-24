@@ -220,6 +220,15 @@ class ProviderAccountController extends Controller
             ->first();
 
         $virtualAccounts = $account?->niumVirtualAccounts()->with('detail')->latest('id')->get() ?? collect();
+        // Discovery inventory is visible only while its exact verified target still belongs here.
+        // This is a local check; an ordinary list must never issue provider HTTP.
+        if ($account !== null) {
+            $discovery = app(\App\Services\Nium\NiumVirtualAccountDiscoveryService::class);
+            $scope = $discovery->verifiedReadScope($account);
+            $virtualAccounts = $virtualAccounts->filter(fn ($va): bool =>
+                $va->provenance !== \App\Services\Nium\NiumVirtualAccountDiscoveryService::PROVENANCE
+                || ($scope !== null && $va->discovery_scope === $scope));
+        }
         // Select only safe task fields. Never serialize the enrollment/claim model.
         $enrichments = NiumVirtualAccountDetailEnrichment::query()
             ->whereIn('nium_virtual_account_id', $virtualAccounts->pluck('id')->all())

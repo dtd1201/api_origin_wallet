@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "status": "DRAFT",
+  "scope": "origin-wallet-production-only",
+  "confinement_backend": "mount_namespace",
+  "runtime_topology": "dedicated_services",
+  "release_root": "/var/www/origin_wallet_releases",
+  "active_release": "/var/www/origin_wallet_releases/va02-discovery-20261221",
+  "shared_storage": "/var/www/origin_wallet/storage",
+  "state_dir": "/var/lib/origin-wallet-deploy",
+  "tmpfs_root": "/run",
+  "php_binary": "/usr/bin/php8.3",
+  "composer_binary": "/usr/local/bin/composer",
+  "build_user": "deploy",
+  "environment_cipher": "AES-256-CBC",
+  "public_storage_link": true,
+  "runtime_environment": {},
+  "protected_path_markers": ["/REPLACE_WITH_ACTUAL_STAGING_ROOT"],
+  "required_config": [
+    "app.key",
+    "database.connections.pgsql.database",
+    "database.connections.pgsql.username",
+    "services.nium.base_url",
+    "services.nium.client_id",
+    "services.nium.auth.header_value",
+    "services.nium.webhook.static_header_value"
+  ],
+  "http_routes": [{"method": "GET", "uri": "/api/test"}],
+  "health": {"url": "https://api.originwallet.asia/api/test", "status": 200},
+  "scheduler_commands": [
+    "bank-rates:sync",
+    "kyc:dispatch-notifications",
+    "nium:discover-virtual-accounts --scheduled --apply",
+    "nium:process-dynamic-payouts",
+    "nium:reconcile-customers",
+    "nium:reconcile-transfers",
+    "nium:sync-wallet-data"
+  ],
+  "scheduler": {
+    "cron_file": "/etc/cron.d/REPLACE_WITH_INVENTORIED_PRODUCTION_FILE",
+    "lock_file": "/run/lock/REPLACE_WITH_EXISTING_PRODUCTION_FLOCK"
+  },
+  "services": {
+    "nginx": {"unit": "nginx.service"},
+    "fpm": {
+      "unit": "REPLACE_WITH_ACTUAL_DEDICATED_FPM.service",
+      "dedicated_production": false,
+      "binary": "/usr/sbin/php-fpm8.3",
+      "config_file": "/etc/php/8.3/fpm/REPLACE_WITH_ACTUAL_CONFIG",
+      "config_sha256": "REPLACE_WITH_VERIFIED_SHA256"
+    },
+    "supervisor": {
+      "unit": "REPLACE_WITH_ACTUAL_DEDICATED_SUPERVISOR.service",
+      "dedicated_production": false,
+      "config_file": "/etc/supervisor/REPLACE_WITH_ACTUAL_CONFIG",
+      "config_sha256": "REPLACE_WITH_VERIFIED_SHA256"
+    },
+    "worker_group": "origin_wallet_worker:*"
+  },
+  "additional_writer_units": [],
+  "references": [
+    {
+      "kind": "nginx",
+      "path": "/etc/nginx/sites-available/REPLACE_WITH_ACTUAL_PRODUCTION_FILE",
+      "sha256": "REPLACE_WITH_VERIFIED_SHA256",
+      "release_occurrences": 1
+    },
+    {
+      "kind": "supervisor",
+      "path": "/etc/supervisor/conf.d/REPLACE_WITH_ACTUAL_PRODUCTION_FILE",
+      "sha256": "REPLACE_WITH_VERIFIED_SHA256",
+      "release_occurrences": 2
+    },
+    {
+      "kind": "scheduler",
+      "path": "/etc/cron.d/REPLACE_WITH_INVENTORIED_PRODUCTION_FILE",
+      "sha256": "REPLACE_WITH_VERIFIED_SHA256",
+      "release_occurrences": 1
+    }
+  ],
+  "private_config": [],
+  "approved_config_changes": [],
+  "evidence": {
+    "file": "/root/REPLACE_WITH_READONLY_RUNTIME_EVIDENCE.json",
+    "sha256": "REPLACE_WITH_VERIFIED_SHA256",
+    "issued_at": "REPLACE_WITH_UTC_ISO8601",
+    "expires_at": "REPLACE_WITH_UTC_ISO8601",
+    "all_writers_and_launchers_inventoried": false,
+    "no_uncontrolled_remote_writers": false,
+    "staging_isolation_verified": false,
+    "effective_proxy_environment_verified": false
+  }
+}

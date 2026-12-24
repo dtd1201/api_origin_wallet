@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Models\ApiToken;
 use App\Models\IntegrationProvider;
 use App\Models\NiumVirtualAccount;
 use App\Models\User;
@@ -13,28 +12,20 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Tests\Concerns\CreatesNiumVirtualAccountApiTokens;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumPaymentIdServiceTest extends TestCase
 {
+    use Bf36DisposablePostgres;
+    use CreatesNiumVirtualAccountApiTokens;
+
     protected function setUp(): void
     {
         parent::setUp();
 
-        // Protected VA receipts require independent claim/assignment commits.
-        // Keep this fixture outside RefreshDatabase's test-wide transaction.
-        config(['database.connections.nium_payment_id_service_test' => [
-            'driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true,
-        ]]);
-        DB::setDefaultConnection('nium_payment_id_service_test');
-        $this->artisan('migrate', ['--database' => 'nium_payment_id_service_test', '--force' => true])->assertSuccessful();
         Http::preventStrayRequests();
-    }
-
-    protected function tearDown(): void
-    {
-        DB::purge('nium_payment_id_service_test');
-        parent::tearDown();
     }
 
     public function test_assign_payment_id_uses_v2_contract_and_persists_safe_virtual_account_reference(): void
@@ -573,7 +564,7 @@ class NiumPaymentIdServiceTest extends TestCase
     {
         $plainToken = Str::random(80);
 
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $user->id,
             'name' => 'test-token',
             'token_hash' => hash('sha256', $plainToken),

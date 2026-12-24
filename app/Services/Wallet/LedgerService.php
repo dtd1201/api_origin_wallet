@@ -8,6 +8,7 @@ use App\Models\LedgerEntry;
 use App\Models\Transfer;
 use App\Services\Nium\NiumBalanceOwnership;
 use App\Services\Nium\NiumTransferReviewService;
+use App\Services\Nium\DynamicConfirmation\{SharedWalletFundsPolicy, SharedWalletReservationInvariant};
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -86,21 +87,20 @@ class LedgerService
             $amount = $this->positiveAmount($transfer);
             $this->assertBooks($balance);
 
+            if ($transfer->provider?->code === 'nium' && $balance->currency === 'USD') {
+                SharedWalletReservationInvariant::assertConsistent($balance);
+            }
+
             if ($this->compare($balance->available_balance, $amount) < 0) {
                 throw new RuntimeException('Insufficient available balance for this transfer.');
             }
 
-            if (NiumTransferReviewService::applies($transfer)) {
-                $providerAvailable = $balance->raw_data['provider_available_balance'] ?? null;
-                if (! is_numeric($providerAvailable)) {
-                    throw new RuntimeException('Nium provider available balance is required before reserving this transfer.');
-                }
-
-                // Admission only: an observation must never rebase Origin books.
-                $providerSpendable = $this->subtract($providerAvailable, $balance->reserved_balance);
-                if ($this->compare($providerSpendable, $amount) < 0) {
-                    throw new RuntimeException('Insufficient available balance for this transfer.');
-                }
+            if ($transfer->provider?->code === 'nium' && $balance->currency === 'USD') {
+                \App\Services\Nium\DynamicConfirmation\DynamicProviderBalance::normalize(
+                    $balance->raw_data['provider_available_balance'] ?? null,
+                    'Nium provider available balance is required before reserving this transfer.');
+                SharedWalletFundsPolicy::assertNew($balance, $amount,
+                    refusal: 'Insufficient available balance for this transfer.');
             }
 
             $newAvailable = $this->subtract($balance->available_balance, $amount);

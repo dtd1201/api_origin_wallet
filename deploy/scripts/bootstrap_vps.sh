@@ -21,10 +21,46 @@ INSTALL_CERTBOT="${INSTALL_CERTBOT:-0}"
 CONFIGURE_SWAP="${CONFIGURE_SWAP:-1}"
 SWAP_SIZE_GB="${SWAP_SIZE_GB:-2}"
 
+# Initial installation only. Inspect names/metadata, never environment contents.
+# Run this guard before package, database, ownership or service mutations.
+APP_DIR="$(readlink -m -- "${APP_DIR}")"
+if [[ -e /var/www/origin_wallet/.env.encrypted || -L /var/www/origin_wallet/.env.encrypted ]]; then
+  echo "STOP: this host has an encrypted Production installation; initial bootstrap is not a release operation." >&2
+  exit 1
+fi
+if [[ -d /var/www/origin_wallet_releases ]] && \
+   [[ -n "$(find /var/www/origin_wallet_releases -mindepth 2 -maxdepth 2 -name .env.encrypted -print -quit)" ]]; then
+  echo "STOP: this host has encrypted Production releases; do not rerun initial bootstrap." >&2
+  exit 1
+fi
+if [[ "${APP_DIR}" == /var/www/origin_wallet/storage || "${APP_DIR}" == /var/www/origin_wallet/storage/* ]]; then
+  echo "STOP: shared storage is never an initial-install application directory." >&2
+  exit 1
+fi
+SEC04_BOOTSTRAP_PARENT="${APP_DIR}"
+while [[ "${SEC04_BOOTSTRAP_PARENT}" != / ]]; do
+  if [[ -e "${SEC04_BOOTSTRAP_PARENT}/.env.encrypted" || -L "${SEC04_BOOTSTRAP_PARENT}/.env.encrypted" ]]; then
+    echo "STOP: this directory belongs to an encrypted installation." >&2
+    exit 1
+  fi
+  SEC04_BOOTSTRAP_PARENT="$(dirname -- "${SEC04_BOOTSTRAP_PARENT}")"
+done
+if [[ "${APP_DIR}" == "/var/www/origin_wallet" ]]; then
+  if [[ -L "${APP_DIR}/storage" ]]; then
+    echo "STOP: preserve the existing shared-storage link." >&2
+    exit 1
+  fi
+  if [[ -d "${APP_DIR}/storage" ]] && \
+     [[ -n "$(find "${APP_DIR}/storage" -type f ! -name .gitignore -print -quit)" ]]; then
+    echo "STOP: existing shared-storage data must not be managed by initial bootstrap." >&2
+    exit 1
+  fi
+fi
+
 if [[ -z "${DB_PASSWORD}" ]]; then
   echo "DB_PASSWORD is required."
   echo "Example:"
-  echo "  DB_PASSWORD='strong-password' APP_DOMAIN='api.originwallet.asia' bash deploy/scripts/bootstrap_vps.sh"
+  echo "  DB_PASSWORD='YOUR_SECURE_DB_PASSWORD' APP_DOMAIN='api.originwallet.asia' bash deploy/scripts/bootstrap_vps.sh"
   exit 1
 fi
 
@@ -138,7 +174,10 @@ clone_repo_if_requested() {
     sudo -u "${DEPLOY_USER}" git -C "${APP_DIR}" pull --ff-only origin "${REPO_REF}"
   else
     log "Cloning repository"
-    rm -rf "${APP_DIR}"
+    if [[ -n "$(find "${APP_DIR}" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+      echo "STOP: refusing to replace a nonempty application directory." >&2
+      return 1
+    fi
     sudo -u "${DEPLOY_USER}" git clone --branch "${REPO_REF}" "${REPO_URL}" "${APP_DIR}"
   fi
 

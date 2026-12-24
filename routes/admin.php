@@ -25,6 +25,7 @@ use App\Http\Controllers\Api\Admin\WalletController;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware('permission:users.view')->group(function (): void {
+    Route::get('users/{user}/provider-accounts/{provider}/virtual-accounts', [UserIntegrationLinkController::class, 'virtualAccounts']);
     Route::apiResource('users', UserController::class)->only(['index', 'show']);
     Route::apiResource('contact-submissions', ContactSubmissionController::class)->only(['index', 'show']);
 });

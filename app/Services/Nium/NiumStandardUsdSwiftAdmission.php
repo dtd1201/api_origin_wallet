@@ -9,14 +9,16 @@ use Illuminate\Support\Facades\{Crypt, DB};
 use RuntimeException;
 use Throwable;
 
-/** One additional standard tuple. No create authorization and no provider mutation. */
+/** Provider-derived Standard admission. No provider mutation or financial authority. */
 final class NiumStandardUsdSwiftAdmission
 {
     public const KEY = 'standard_usd_swift';
+    public const CONTRACT = 'nium-standard-usd-swift-admission-v2';
 
     public function candidate(Beneficiary $b): bool
     {
-        return $b->country_code === 'HK' && $b->bank_country_code === 'BH'
+        return preg_match('/^[A-Z]{2}$/D', (string) $b->country_code) === 1
+            && preg_match('/^[A-Z]{2}$/D', $b->destinationCountry()) === 1
             && $b->currency === 'USD' && $b->payout_method === 'SWIFT'
             && in_array($b->beneficiary_type, ['business', 'company', 'corporate'], true);
     }
@@ -40,23 +42,32 @@ final class NiumStandardUsdSwiftAdmission
         } catch (Throwable) { $allowed = false; }
         // Permanent business permission has no expiry. Only an actually retained
         // runtime snapshot can supply its projection lifetime; no synthetic date.
-        $expires = $allowed && config('nium_standard_usd_swift.authorization.mode') !== 'PERMANENT_CORRIDOR'
+        $generic = $allowed && ($admission['contract_version'] ?? null) === self::CONTRACT;
+        $expires = $allowed && ! $generic && config('nium_standard_usd_swift.authorization.mode') !== 'PERMANENT_CORRIDOR'
             ? config('nium_standard_usd_swift.authorization.valid_until') : null;
+        if ($generic) {
+            $context = $admission['provider_context'];
+            $expires = (new \DateTimeImmutable($context['fetched_at']))->modify('+'.$context['ttl'].' seconds')->format(DATE_ATOM);
+            $schemaExpires = (new \DateTimeImmutable($context['schema']['fetched_at']))->modify('+'.max(1,
+                (int) config('services.nium.beneficiary_requirements_cache_seconds', 3600)).' seconds')->format(DATE_ATOM);
+            if (new \DateTimeImmutable($schemaExpires) < new \DateTimeImmutable($expires)) $expires = $schemaExpires;
+        }
         if ($allowed && isset($admission['customer_details']['expires_at'])
             && ($expires === null || new \DateTimeImmutable($admission['customer_details']['expires_at']) < new \DateTimeImmutable($expires))) {
             $expires = $admission['customer_details']['expires_at'];
         }
         return ['allowed' => $allowed, 'reason' => $allowed ? null : 'standard_usd_swift_admission_unavailable',
             'expires_at' => $expires,
-            'beneficiary_id' => $b->id, 'provider_id' => $b->provider_id, 'company_country' => 'HK',
-            'destination_country' => 'BH', 'source_currency' => 'USD', 'destination_currency' => 'USD',
+            'authorization_mode' => $allowed ? ($generic ? 'PERMANENT_POPULATION' : config('nium_standard_usd_swift.authorization.mode', 'LEGACY_TEMPORARY')) : null,
+            'beneficiary_id' => $b->id, 'provider_id' => $b->provider_id, 'company_country' => $b->country_code,
+            'destination_country' => $b->destinationCountry(), 'source_currency' => 'USD', 'destination_currency' => $b->currency,
             'payout_method' => 'SWIFT'];
     }
 
     /** Local checks only, including when called under the existing owner locks. */
-    public function local(Beneficiary $b, ?array $retainedDetails = null): array
+    public function local(Beneficiary $b, ?array $retainedDetails = null, ?array $retainedBinding = null): array
     {
-        return $this->evaluate($b, false, $retainedDetails);
+        return $this->evaluate($b, false, $retainedDetails, $retainedBinding);
     }
 
     /** Explicit preparation before selection/store; never invoked by approval. */
@@ -65,10 +76,12 @@ final class NiumStandardUsdSwiftAdmission
         OwnerFirst::outside();
         $prepared = $this->evaluate($b, true);
         // Recheck account, authorization and registration after any provider GET.
-        return $this->local($b->fresh(['user', 'provider']), $prepared['customer_details'] ?? null);
+        $current = $this->local($b->fresh(['user', 'provider']), $prepared['customer_details'] ?? null, $prepared);
+        if ($current !== $prepared) $this->deny();
+        return $current;
     }
 
-    private function evaluate(Beneficiary $b, bool $refresh, ?array $retainedDetails = null): array
+    private function evaluate(Beneficiary $b, bool $refresh, ?array $retainedDetails = null, ?array $retainedBinding = null): array
     {
         try {
             if (config('nium_standard_usd_swift.enabled') !== true || ! $this->candidate($b)
@@ -91,8 +104,19 @@ final class NiumStandardUsdSwiftAdmission
                 || $account->wallet_id_verified_at->isFuture()
                 || ! filled($account->external_customer_id) || ! filled($account->external_account_id)) $this->deny();
             $scope = $this->scope($b, $account);
-            $approval = config('nium_standard_usd_swift.authorization');
-            $this->assertAuthorization($b, $scope, $approval);
+            // An old seal always keeps its exact authorization reader, even after activation.
+            $generic = $retainedBinding === null ? config('nium_standard_usd_swift.population_enabled') === true
+                : ($retainedBinding['contract_version'] ?? null) === self::CONTRACT;
+            if (isset($retainedBinding['contract_version']) && $retainedBinding['contract_version'] !== self::CONTRACT) $this->deny();
+            $approval = config('nium_standard_usd_swift.'.($generic ? 'population_authorization' : 'authorization'));
+            if ($generic) {
+                if (config('nium_standard_usd_swift.population_enabled') !== true) $this->deny();
+                $this->assertAuthorization($b, $scope, $approval, true);
+            } else {
+                // Historical permission remains exactly HK company / BH bank.
+                if ($b->country_code !== 'HK' || $b->bank_country_code !== 'BH') $this->deny();
+                $this->assertAuthorization($b, $scope, $approval);
+            }
 
             $evidence = app(NiumBeneficiaryPayoutMethodResolver::class)->successfulRequestEvidence($b);
             $log = $evidence === null ? null : ApiRequestLog::query()->find($evidence->apiRequestLogId);
@@ -107,8 +131,30 @@ final class NiumStandardUsdSwiftAdmission
                 || hash('sha256', $exchange->raw_request_body) !== $exchange->request_body_sha256
                 || hash('sha256', $exchange->raw_response_body) !== $exchange->response_body_sha256) $this->deny();
             $request = ExactProviderJson::decode($exchange->raw_request_body);
-            if (($request['beneficiaryCountryCode'] ?? null) !== 'HK' || ($request['destinationCountry'] ?? null) !== 'BH'
+            if (($request['beneficiaryCountryCode'] ?? null) !== $b->country_code || ($request['destinationCountry'] ?? null) !== $b->destinationCountry()
                 || NiumReceivingAccountIdentity::fromPayload($request) === null) $this->deny();
+            $context = null;
+            if ($generic) {
+                $contexts = app(NiumStandardBeneficiaryDataContext::class);
+                if (($request['destinationCurrency'] ?? null) !== $b->currency || ($request['payoutMethod'] ?? null) !== 'SWIFT'
+                    || ($request['beneficiaryAccountType'] ?? null) !== 'Corporate') $this->deny();
+                if ($refresh) {
+                    // Reuse authenticated client/customer discovery and the registration schema.
+                    // Validate the exact saved registration payload without editing the beneficiary.
+                    [$corridor, $schema] = app(NiumBeneficiaryService::class)->requirements($b, standard: true);
+                    $schema->assertTrusted(max(1, (int) config('services.nium.beneficiary_requirements_cache_seconds', 3600)));
+                    app(NiumBeneficiaryPreflightValidator::class)->validate(
+                        [...json_decode($exchange->raw_request_body, true, 64, JSON_THROW_ON_ERROR),
+                            'customerType' => $schema->dimensions['customerType']], $corridor, $schema);
+                    $context = $b->standardCreateEvidence;
+                } else $context = $retainedBinding['provider_context'] ?? null;
+                $contexts->assertCurrent($b, $context, requireSchema: true);
+                $countries = $context['corridor']['customerCountry'] ?? null;
+                $countries = is_string($countries) ? [$countries] : $countries;
+                if (! is_array($countries) || ! array_is_list($countries)
+                    || ! in_array($this->senderCountry($b), $countries, true)
+                    || (array_key_exists('ignoreLookup', $context['corridor']) && $context['corridor']['ignoreLookup'] !== false)) $this->deny();
+            }
             $envelope = ExactProviderJson::decode($exchange->raw_response_body);
             $response = $envelope;
             if (array_key_exists('data', $envelope)) {
@@ -135,8 +181,10 @@ final class NiumStandardUsdSwiftAdmission
                     'provider_account_id' => $scope['provider_account_id'], 'customer' => $scope['customer'],
                     'beneficiary_id' => (string) $b->id, 'destination_country' => $b->country_code,
                     'destination_currency' => $b->currency, 'payout_method' => $b->payout_method,
-                    'standard_usd_swift_bank_country' => $b->bank_country_code,
-                    'current_receiving_record_sha256' => DynamicReceivingAccountBinding::fingerprint($b)];
+                    'standard_usd_swift_bank_country' => $b->destinationCountry(),
+                    ...($generic ? ['standard_admission_contract' => self::CONTRACT] : []),
+                    'current_receiving_record_sha256' => $generic ? DynamicReceivingAccountBinding::fingerprintWithCountries($b)
+                        : DynamicReceivingAccountBinding::fingerprint($b)];
                 if ($refresh) {
                     // Capture returns the exact verified observation; no later
                     // shared-cache reread can substitute a different snapshot.
@@ -154,7 +202,11 @@ final class NiumStandardUsdSwiftAdmission
             }
             if ($registered['reason_codes'] !== []) $this->deny();
             return ['scope' => $scope, 'approval_sha256' => hash('sha256', json_encode($approval, JSON_THROW_ON_ERROR)),
-                'registration' => $binding, 'receiving_sha256' => DynamicReceivingAccountBinding::fingerprint($b),
+                'registration' => $binding, 'receiving_sha256' => $generic ? DynamicReceivingAccountBinding::fingerprintWithCountries($b)
+                    : DynamicReceivingAccountBinding::fingerprint($b),
+                ...($generic ? ['contract_version' => self::CONTRACT, 'provider_context' => $context,
+                    'sender' => ['regulatory_region' => 'HK', 'country' => $this->senderCountry($b), 'type' => 'BUSINESS'],
+                    'bank_country' => $b->bank_country_code] : []),
                 ...($details !== null ? ['customer_details' => $details] : [])];
         } catch (Throwable $e) {
             throw new RuntimeException('standard_usd_swift_admission_unavailable', previous: $e);
@@ -171,7 +223,22 @@ final class NiumStandardUsdSwiftAdmission
             'source_currency' => 'USD', 'destination_currency' => 'USD', 'payout_method' => 'SWIFT'];
     }
 
-    private function assertAuthorization(Beneficiary $b, array $runtimeScope, mixed $approval): void
+    /** V3 policy has no destination allowlist; exact runtime/provider evidence still gates each tuple. */
+    public function genericBusinessScope(Beneficiary $b): array
+    {
+        return ['provider_id' => (string) $b->provider_id,
+            'origin' => rtrim((string) config('services.nium.base_url'), '/'), 'client' => app(NiumService::class)->clientId(),
+            'customer_region' => 'HK', 'customer_country' => 'HK', 'customer_type' => 'BUSINESS',
+            'beneficiary_type' => 'CORPORATE', 'destination_policy' => 'AUTHENTICATED_PROVIDER_SUPPORTED',
+            'source_currency' => 'USD', 'destination_currency' => 'USD', 'payout_method' => 'SWIFT'];
+    }
+
+    private function senderCountry(Beneficiary $b): ?string
+    {
+        return $b->user->kycProfile?->registered_country_code ?? $b->user->kycProfile?->country_code;
+    }
+
+    private function assertAuthorization(Beneficiary $b, array $runtimeScope, mixed $approval, bool $generic = false): void
     {
         if (! is_array($approval)
             || ($approval['evidence_source'] ?? null) !== 'NIUM'
@@ -188,14 +255,16 @@ final class NiumStandardUsdSwiftAdmission
                 'wallet_debit_model', 'evidence_source', 'evidence_sha256', 'evidence_reference',
                 'fee_policy_basis', 'provider_fee_applicability'];
             if (array_diff(array_keys($approval), $keys) !== [] || array_diff($keys, array_keys($approval)) !== []
-                || $approval['schema_version'] !== 2 || $approval['mode'] !== 'PERMANENT_CORRIDOR'
+                || $approval['schema_version'] !== ($generic ? 3 : 2)
+                || $approval['mode'] !== ($generic ? 'PERMANENT_POPULATION' : 'PERMANENT_CORRIDOR')
                 || $approval['population'] !== 'ALL_ELIGIBLE' || ! is_array($approval['scope'])
                 || $approval['fee_policy_basis'] !== 'BUSINESS_OWNER_APPROVED'
                 || $approval['provider_fee_applicability'] !== 'CUSTOMER_SPECIFIC_ASSIGNMENT_UNVERIFIED'
                 || ! is_string($approval['evidence_reference']) || trim($approval['evidence_reference']) === '') $this->deny();
             // JSON object key order does not change scope meaning; values and keys remain exact.
             $actual = $approval['scope'];
-            $expected = $this->businessScope($b);
+            $expected = $generic ? $this->genericBusinessScope($b) : $this->businessScope($b);
+            if ($generic && $this->senderCountry($b) !== 'HK') $this->deny();
             ksort($actual);
             ksort($expected);
             if ($actual !== $expected || $this->effectiveUtc($approval['valid_from']) > now()->toDateTimeImmutable()) $this->deny();
@@ -205,7 +274,7 @@ final class NiumStandardUsdSwiftAdmission
         }
 
         // Preserve the legacy scope, parsing and boundary behavior. Never infer permanence.
-        if (($approval['scope'] ?? null) !== $runtimeScope
+        if ($generic || ($approval['scope'] ?? null) !== $runtimeScope
             || ! is_string($approval['valid_from'] ?? null) || ! is_string($approval['valid_until'] ?? null)
             || new \DateTimeImmutable($approval['valid_from']) > now()->toDateTimeImmutable()
             || new \DateTimeImmutable($approval['valid_until']) <= now()->toDateTimeImmutable()) $this->deny();
@@ -230,7 +299,7 @@ final class NiumStandardUsdSwiftAdmission
             'wallet' => $a->external_account_id, 'customer_verified_at' => $a->customer_id_verified_at?->toISOString(),
             'wallet_verified_at' => $a->wallet_id_verified_at?->toISOString(),
             'provider_ids_verified_at' => $a->provider_ids_verified_at?->toISOString(),
-            'company_country' => 'HK', 'destination_country' => 'BH', 'beneficiary_type' => 'CORPORATE',
+            'company_country' => $b->country_code, 'destination_country' => $b->destinationCountry(), 'beneficiary_type' => 'CORPORATE',
             'source_currency' => 'USD', 'destination_currency' => 'USD', 'payout_method' => 'SWIFT'];
     }
 
@@ -239,8 +308,10 @@ final class NiumStandardUsdSwiftAdmission
     {
         OwnerFirst::outside();
         $binding = $this->prepare($b);
-        $corridor = app(NiumSupportedCorridorService::class)->assertSupported($b, 'SWIFT', ['SWIFT'], false, null, true);
-        $binding = $this->local($b->fresh(['user', 'provider']), $binding['customer_details'] ?? null);
+        $corridor = $binding['provider_context']['corridor']
+            ?? app(NiumSupportedCorridorService::class)->assertSupported($b, 'SWIFT', ['SWIFT'], false, null, true);
+        $current = $this->local($b->fresh(['user', 'provider']), $binding['customer_details'] ?? null, $binding);
+        if ($current !== $binding) $this->deny();
         return Crypt::encryptString(json_encode(['binding' => $binding, 'instruction' => $this->instruction($instruction),
             'corridor' => $corridor, 'observed_at' => now()->toISOString()], JSON_THROW_ON_ERROR));
     }
@@ -254,7 +325,7 @@ final class NiumStandardUsdSwiftAdmission
                 || $t->source_currency !== 'USD' || $t->target_currency !== 'USD' || $t->transfer_type !== 'payout'
                 || $t->fx_quote_id !== null || $t->fx_rate !== null || $t->target_amount !== null
                 || $t->source_bank_account_id !== null
-                || $saved['binding'] !== $this->local($t->beneficiary, $saved['binding']['customer_details'] ?? null)
+                || $saved['binding'] !== $this->local($t->beneficiary, $saved['binding']['customer_details'] ?? null, $saved['binding'])
                 || $saved['instruction'] !== $this->instruction($t->toArray())
                 || new \DateTimeImmutable($saved['observed_at']) > now()->toDateTimeImmutable()
                 || (new \DateTimeImmutable($saved['observed_at']))->modify('+'.max(1, min(3600,

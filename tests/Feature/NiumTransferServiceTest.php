@@ -12,20 +12,23 @@ use App\Models\User;
 use App\Models\UserProviderAccount;
 use App\Services\Integrations\ProviderTransferManager;
 use App\Services\Nium\NiumTransferService;
+use App\Services\Nium\DynamicConfirmation\DynamicPayoutWalletSnapshot;
 use App\Services\Wallet\LedgerService;
+use App\Services\Wallet\Concurrency\OwnerFirst;
 use App\Services\Wallet\TransferApprovalService;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Support\Bf36DisposablePostgres;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\TestCase;
 
 class NiumTransferServiceTest extends TestCase
 {
-    use RefreshDatabase;
+    use Bf36DisposablePostgres;
 
     protected function setUp(): void
     {
@@ -40,6 +43,39 @@ class NiumTransferServiceTest extends TestCase
 
         config()->set('services.nium.webhook.static_header_name', 'x-partner-key');
         config()->set('services.nium.webhook.static_header_value', 'test-partner-key');
+        config()->set([
+            'wallet.ledger.enabled' => true,
+            'wallet.ledger.require_synced_balance' => true,
+            'wallet.transfer_controls.require_admin_approval' => true,
+            'wallet.transfer_controls.approval_threshold_amount' => 0,
+            'services.nium.payout_fx_enabled' => false,
+            'services.nium.wallet_balance_endpoint' => '/api/v1/client/{clientHashId}/customer/{customerHashId}/wallet/{walletHashId}',
+        ]);
+        Http::preventStrayRequests();
+        // Registered before each test's remittance fake: never let its success,
+        // rejection or timeout response masquerade as authenticated wallet evidence.
+        Http::fake(function ($request) {
+            OwnerFirst::outside();
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertFalse(DB::connection()->getPdo()->inTransaction());
+            if ($request->method() !== 'GET' || preg_match(
+                '~^https://gatewaysandbox\.nium\.com/api/v1/client/([^/]+)/customer/([^/]+)/wallet/([^/?]+)$~',
+                $request->url(), $matches,
+            ) !== 1) return null;
+            $this->assertSame(config('services.nium.client_id'), $matches[1]);
+            $this->assertSame([config('services.nium.auth.header_value')], $request->header('x-api-key'));
+            $account = UserProviderAccount::query()->where('external_customer_id', $matches[2])
+                ->where('external_account_id', $matches[3])->sole();
+            $wallet = Balance::query()->where('user_id', $account->user_id)->where('provider_id', $account->provider_id)
+                ->where('external_account_id', $account->external_account_id)->where('currency', 'USD')->sole();
+            $this->assertSame('nium', $account->provider->code);
+            $this->assertSame('active', $account->status);
+            $this->assertNotNull($wallet->as_of);
+            // Independent provider spendable fixture; do not derive P from local holds.
+            return Http::response([['clientHashId' => $matches[1], 'customerHashId' => $matches[2],
+                'walletHashId' => $matches[3], 'currency' => 'USD', 'balance' => '1000.00000000',
+                'withHoldingBalance' => '0.00000000']]);
+        });
     }
 
     private function purposeCodesRoute(): array
@@ -63,14 +99,11 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_submit_transfer_creates_nium_remittance_and_updates_transfer(): void
     {
-        $this->app->detectEnvironment(fn (): string => 'staging');
         $provider = IntegrationProvider::query()->create([
             'code' => 'nium',
             'name' => 'Nium',
             'status' => 'active',
         ]);
-
-        config()->set('wallet.transfer_controls.require_admin_approval', false);
 
         $user = User::factory()->create(['kyc_status' => 'verified']);
         $user->profile()->create(['user_type' => 'business', 'country_code' => 'HK']);
@@ -90,9 +123,11 @@ class NiumTransferServiceTest extends TestCase
         Balance::query()->create([
             'user_id' => $user->id,
             'provider_id' => $provider->id,
+            'external_account_id' => 'wallet_hash_123',
             'currency' => 'USD',
             'available_balance' => 1000,
             'ledger_balance' => 1000,
+            'reserved_balance' => 0,
             'as_of' => now(),
         ]);
 
@@ -125,7 +160,7 @@ class NiumTransferServiceTest extends TestCase
             'fee_currency' => 'USD',
         ]);
 
-        config()->set('services.nium.base_url', 'https://gateway.sandbox.nium.com');
+        config()->set('services.nium.base_url', 'https://gatewaysandbox.nium.com');
         config()->set('services.nium.client_id', 'client_hash_123');
         config()->set('services.nium.auth', [
             'mode' => 'header',
@@ -134,14 +169,16 @@ class NiumTransferServiceTest extends TestCase
         ]);
 
         Http::fake([...$this->purposeCodesRoute(),
-            'https://gateway.sandbox.nium.com/api/v1/client/client_hash_123/customer/cust_hash_123/wallet/wallet_hash_123/remittance' => Http::response([
+            'https://gatewaysandbox.nium.com/api/v1/client/client_hash_123/customer/cust_hash_123/wallet/wallet_hash_123/remittance' => Http::response([
                 'message' => 'Transfer accepted',
                 'payment_id' => 'pay_123',
                 'system_reference_number' => 'RT6431795378',
             ], 200),
         ]);
 
-        $updated = app(NiumTransferService::class)->submitTransfer(
+        $transfer = $this->approveFixtureTransfer($transfer);
+        $this->reserveFixtureTransfer($transfer);
+        $updated = $this->submitWithStagingDiagnostics(
             $provider,
             $transfer->fresh(['provider', 'user', 'beneficiary'])
         );
@@ -153,7 +190,7 @@ class NiumTransferServiceTest extends TestCase
         Http::assertSent(function ($request): bool {
             $data = $request->data();
 
-            return $request->url() === 'https://gateway.sandbox.nium.com/api/v1/client/client_hash_123/customer/cust_hash_123/wallet/wallet_hash_123/remittance'
+            return $request->url() === 'https://gatewaysandbox.nium.com/api/v1/client/client_hash_123/customer/cust_hash_123/wallet/wallet_hash_123/remittance'
                 && $request->hasHeader('x-api-key', 'nium-api-key')
                 && $data['beneficiary']['id'] === 'bnf_hash_123'
                 && $data['payout']['sourceCurrency'] === 'USD'
@@ -200,7 +237,8 @@ class NiumTransferServiceTest extends TestCase
         [$provider, $transfer] = $this->makeSubmittableTransfer([
             'status' => 'approval_required', 'purpose_code' => 'IR004', 'reference_text' => 'INV-APPROVAL-001',
         ]);
-        $approver = User::factory()->create();
+        $approver = User::factory()->create(['status' => 'active']);
+        $approver->roles()->create(['role_code' => 'admin']);
         $levels = [];
         $baselineLevel = DB::transactionLevel();
         Http::fake(function ($request) use (&$levels) {
@@ -210,7 +248,10 @@ class NiumTransferServiceTest extends TestCase
                     ['description' => 'Medical Treatment', 'purposeCode' => 'IR004'],
                 ]);
             }
-            $this->assertTrue($request->method() === 'POST' && str_ends_with((string) parse_url($request->url(), PHP_URL_PATH), '/remittance'));
+            if (! $this->isRemittancePost($request)) {
+                return null;
+            }
+            $this->assertTrue($this->isRemittancePost($request));
 
             return Http::response(['systemReferenceNumber' => 'RT-APPROVAL-001']);
         });
@@ -233,12 +274,16 @@ class NiumTransferServiceTest extends TestCase
     public function test_admin_approval_auto_submit_unknown_and_rejection_preserve_approval(): void
     {
         [$provider, $transfer] = $this->makeSubmittableTransfer(['status' => 'approval_required']);
-        $approver = User::factory()->create();
+        $approver = User::factory()->create(['status' => 'active']);
+        $approver->roles()->create(['role_code' => 'admin']);
         Http::fake(function ($request) {
             if (str_contains($request->url(), '/purposeCodes')) {
                 return Http::response([
                     ['description' => 'General Goods Trades', 'purposeCode' => 'IR01811'],
                 ]);
+            }
+            if (! $this->isRemittancePost($request)) {
+                return null;
             }
             throw new ConnectionException('unknown approval outcome');
         });
@@ -251,7 +296,8 @@ class NiumTransferServiceTest extends TestCase
     public function test_draft_nium_approval_does_not_auto_submit(): void
     {
         [$provider, $transfer] = $this->makeSubmittableTransfer(['status' => 'draft']);
-        $approver = User::factory()->create();
+        $approver = User::factory()->create(['status' => 'active']);
+        $approver->roles()->create(['role_code' => 'admin']);
         Http::fake([
             '*api/v1/remittance/purposeCodes' => Http::response([
                 ['description' => 'General Goods Trades', 'purposeCode' => 'IR01811'],
@@ -309,7 +355,7 @@ class NiumTransferServiceTest extends TestCase
             'status' => 'pending',
         ]);
 
-        config()->set('services.nium.base_url', 'https://gateway.sandbox.nium.com');
+        config()->set('services.nium.base_url', 'https://gatewaysandbox.nium.com');
         config()->set('services.nium.client_id', 'client_hash_123');
         config()->set('services.nium.auth', [
             'mode' => 'header',
@@ -318,7 +364,7 @@ class NiumTransferServiceTest extends TestCase
         ]);
 
         Http::fake([...$this->purposeCodesRoute(),
-            'https://gateway.sandbox.nium.com/api/v1/client/client_hash_123/customer/cust_hash_123/wallet/wallet_hash_123/remittance/RT6431795378/audit' => Http::response([
+            'https://gatewaysandbox.nium.com/api/v1/client/client_hash_123/customer/cust_hash_123/wallet/wallet_hash_123/remittance/RT6431795378/audit' => Http::response([
                 [
                     'status' => 'PENDING',
                 ],
@@ -379,14 +425,13 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_manager_sync_rejects_conflicting_terminal_status_without_changing_ledger(): void
     {
-        [$provider, $transfer] = $this->makeSubmittableTransfer([
-            'external_transfer_id' => 'RT-TERMINAL-CONFLICT',
-        ]);
+        [$provider, $transfer] = $this->makeSubmittableTransfer();
 
         $ledger = app(LedgerService::class);
-        $ledger->reserveTransfer($transfer);
+        $this->reserveFixtureTransfer($transfer);
 
         $transfer->update([
+            'external_transfer_id' => 'RT-TERMINAL-CONFLICT',
             'status' => 'completed',
             'completed_at' => now(),
         ]);
@@ -441,7 +486,7 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_same_transfer_submitted_twice_sends_one_provider_post(): void
     {
-        [$provider, $transfer] = $this->makeSubmittableTransfer();
+        [$provider, $transfer] = $this->makeSubmittableTransfer(reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response(['systemReferenceNumber' => 'RT-ONCE', 'paymentId' => 'PAY-ONCE'])]);
 
         app(NiumTransferService::class)->submitTransfer($provider, $transfer);
@@ -466,6 +511,10 @@ class NiumTransferServiceTest extends TestCase
                 'external_customer_id' => 'provider-account-customer',
                 'external_account_id' => 'provider-account-wallet',
             ]);
+        Balance::query()->where('user_id', $transfer->user_id)->where('provider_id', $provider->id)
+            ->where('external_account_id', 'wallet-test')->where('currency', 'USD')
+            ->update(['external_account_id' => 'provider-account-wallet']);
+        $this->reserveFixtureTransfer($transfer);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response(['systemReferenceNumber' => 'RT-PROVIDER-ACCOUNT'])]);
 
         app(NiumTransferService::class)->submitTransfer($provider, $transfer);
@@ -484,7 +533,7 @@ class NiumTransferServiceTest extends TestCase
             'target_currency' => 'USD',
             'fx_quote_id' => null,
             'fx_rate' => null,
-        ]);
+        ], reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response(['systemReferenceNumber' => 'RT-SAME-CURRENCY'])]);
 
         $updated = app(NiumTransferService::class)->submitTransfer(
@@ -506,7 +555,7 @@ class NiumTransferServiceTest extends TestCase
         [$provider, $transfer] = $this->makeSubmittableTransfer([
             'fx_quote_id' => null,
             'fx_rate' => null,
-        ]);
+        ], reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response(['systemReferenceNumber' => 'RT-LIVE-FX'])]);
 
         $updated = app(NiumTransferService::class)->submitTransfer(
@@ -531,7 +580,7 @@ class NiumTransferServiceTest extends TestCase
             'target_currency' => 'EUR',
             'fx_quote_id' => null,
             'fx_rate' => null,
-        ]);
+        ], reserve: true);
 
         $transfer->beneficiary->update([
             'currency' => 'EUR',
@@ -540,7 +589,7 @@ class NiumTransferServiceTest extends TestCase
         Http::fake([
             ...$this->purposeCodesRoute(),
 
-            'https://gateway.sandbox.nium.test/api/v1/client/client_hash_test/customer/customer-test/wallet/wallet-test/lockExchangeRate*'
+            'https://gatewaysandbox.nium.com/api/v1/client/client_hash_test/customer/customer-test/wallet/wallet-test/lockExchangeRate*'
                 => Http::response([
                     'audit_id' => 778,
                     'fx_hold_id' => 'hold-auto-778',
@@ -598,7 +647,7 @@ class NiumTransferServiceTest extends TestCase
         [$provider, $transfer] = $this->makeSubmittableTransfer([
             'target_currency' => 'EUR',
             'fx_rate' => '0.9150000000',
-        ]);
+        ], reserve: true);
 
         $transfer->beneficiary->update([
             'currency' => 'EUR',
@@ -661,7 +710,7 @@ class NiumTransferServiceTest extends TestCase
             'target_currency' => 'EUR',
             'fx_quote_id' => null,
             'fx_rate' => null,
-        ]);
+        ], reserve: true);
 
         $transfer->beneficiary->update([
             'currency' => 'EUR',
@@ -696,7 +745,7 @@ class NiumTransferServiceTest extends TestCase
         [$provider, $transfer] = $this->makeSubmittableTransfer([
             'target_currency' => 'EUR',
             'fx_rate' => '0.9150000000',
-        ]);
+        ], reserve: true);
 
         $transfer->beneficiary->update([
             'currency' => 'EUR',
@@ -757,7 +806,7 @@ class NiumTransferServiceTest extends TestCase
                     'payout' => ['swiftFeeType' => 'SHA'],
                 ],
             ],
-        ]);
+        ], reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response(['systemReferenceNumber' => 'RT-SWIFT'])]);
 
         app(NiumTransferService::class)->submitTransfer($provider, $transfer);
@@ -784,7 +833,7 @@ class NiumTransferServiceTest extends TestCase
                     ],
                 ],
             ],
-        ]);
+        ], reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response(['systemReferenceNumber' => 'RT-AUTHORITATIVE'])]);
 
         app(NiumTransferService::class)->submitTransfer($provider, $transfer);
@@ -809,7 +858,7 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_inactive_unsynced_and_unsupported_beneficiaries_fail_before_http(): void
     {
-        [$provider, $transfer] = $this->makeSubmittableTransfer();
+        [$provider, $transfer] = $this->makeSubmittableTransfer(reserve: true);
         foreach ([
             ['beneficiary_status' => 'inactive'],
             ['external_beneficiary_id' => null],
@@ -836,7 +885,7 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_blocked_provider_account_fails_before_http(): void
     {
-        [$provider, $transfer] = $this->makeSubmittableTransfer();
+        [$provider, $transfer] = $this->makeSubmittableTransfer(reserve: true);
         $transfer->user->providerAccounts()->where('provider_id', $provider->id)->update([
             'reconciliation_status' => 'quarantined',
             'security_conflict_at' => now(),
@@ -865,7 +914,7 @@ class NiumTransferServiceTest extends TestCase
                     'payout' => ['swiftFeeType' => 'SHA'],
                 ],
             ],
-        ]);
+        ], reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response([])]);
         $this->expectException(RuntimeException::class);
         try {
@@ -882,7 +931,7 @@ class NiumTransferServiceTest extends TestCase
             'target_amount' => 9.2,
             'fx_quote_id' => null,
             'fx_rate' => null,
-        ]);
+        ], reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response([])]);
         $this->expectException(RuntimeException::class);
         try {
@@ -898,7 +947,6 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_provider_error_appends_operational_data_without_replacing_nium_fixture_data(): void
     {
-        $this->app->detectEnvironment(fn (): string => 'staging');
         [$provider, $transfer] = $this->makeSubmittableTransfer([
             'purpose_code' => 'IR01811',
             'raw_data' => [
@@ -908,7 +956,7 @@ class NiumTransferServiceTest extends TestCase
                     'payout' => ['swiftFeeType' => 'SHA'],
                 ],
             ],
-        ]);
+        ], reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response([
             'status' => 'BAD_REQUEST',
             'code' => 'invalid_request',
@@ -937,7 +985,7 @@ class NiumTransferServiceTest extends TestCase
         ], 400)]);
 
         try {
-            app(NiumTransferService::class)->submitTransfer($provider, $transfer);
+            $this->submitWithStagingDiagnostics($provider, $transfer);
             $this->fail('Expected the provider error to reject the transfer.');
         } catch (RuntimeException $exception) {
             $this->assertSame('Invalid transfer request.', $exception->getMessage());
@@ -969,7 +1017,7 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_accepted_response_without_system_reference_is_marked_unknown(): void
     {
-        [$provider, $transfer] = $this->makeSubmittableTransfer();
+        [$provider, $transfer] = $this->makeSubmittableTransfer(reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response([
             'status' => 'ACCEPTED',
             'message' => 'Transfer accepted.',
@@ -989,7 +1037,7 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_uncertain_provider_response_preserves_authoritative_references_for_reconciliation(): void
     {
-        [$provider, $transfer] = $this->makeSubmittableTransfer();
+        [$provider, $transfer] = $this->makeSubmittableTransfer(reserve: true);
 
         Http::fake([
             ...$this->purposeCodesRoute(),
@@ -1022,8 +1070,7 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_successful_transfer_reference_remains_compatible_with_lifecycle_webhook(): void
     {
-        config()->set('wallet.ledger.enabled', false);
-        [$provider, $transfer] = $this->makeSubmittableTransfer();
+        [$provider, $transfer] = $this->makeSubmittableTransfer(reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response([
             'systemReferenceNumber' => 'RT-WEBHOOK-LIFECYCLE',
             'paymentId' => 'PAY-WEBHOOK-LIFECYCLE',
@@ -1058,9 +1105,7 @@ class NiumTransferServiceTest extends TestCase
                     'payoutMethod' => 'SWIFT',
                 ],
             ],
-        ]);
-        Http::fake([...$this->purposeCodesRoute(), '*' => Http::response([])]);
-
+        ], reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response(['systemReferenceNumber' => 'RT-AUTHORITATIVE-FEE'])]);
         app(NiumTransferService::class)->submitTransfer($provider, $transfer);
         Http::assertSent(fn ($request): bool => $this->isRemittancePost($request)
@@ -1069,7 +1114,7 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_timeout_after_provider_acceptance_marks_unknown_and_never_posts_again(): void
     {
-        [$provider, $transfer] = $this->makeSubmittableTransfer();
+        [$provider, $transfer] = $this->makeSubmittableTransfer(reserve: true);
         $attempts = 0;
         Http::fake(function ($request) use (&$attempts) {
             if (str_contains($request->url(), '/purposeCodes')) {
@@ -1100,7 +1145,7 @@ class NiumTransferServiceTest extends TestCase
 
     public function test_evidence_persistence_failure_marks_unknown_and_never_posts_again(): void
     {
-        [$provider, $transfer] = $this->makeSubmittableTransfer();
+        [$provider, $transfer] = $this->makeSubmittableTransfer(reserve: true);
         Http::fake([...$this->purposeCodesRoute(), '*' => Http::response(['systemReferenceNumber' => 'RT-EVIDENCE-UNKNOWN'])]);
         ApiRequestLog::creating(static function (ApiRequestLog $log): void {
             if ($log->operation === 'transfer_money') {
@@ -1189,12 +1234,20 @@ class NiumTransferServiceTest extends TestCase
         try {
             app(ProviderTransferManager::class)->submitTransfer($provider, $rejectedTransfer);
             $this->fail('Provider rejection must be surfaced.');
-        } catch (RuntimeException) {
-            // A definite provider rejection releases the transfer hold.
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Rejected', $exception->getMessage());
         }
+        $rejected = $rejectedTransfer->fresh();
+        $this->assertSame('failed', $rejected->status);
+        // A POST response records the outcome. The existing terminal lifecycle
+        // closes its own hold; preflight no-wire cleanup does not own this path.
+        app(LedgerService::class)->applyTransferTerminalStatus($rejected);
         $rejectedBalance = Balance::query()->where('user_id', $rejectedTransfer->user_id)->sole();
         $this->assertSame('1000.00000000', $rejectedBalance->available_balance);
         $this->assertSame('0.00000000', $rejectedBalance->reserved_balance);
+        $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $rejected->id)->where('entry_type', 'hold')->count());
+        $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $rejected->id)->where('entry_type', 'release')->count());
+        $this->assertCount(1, collect(Http::recorded())->filter(fn ($pair) => $this->isRemittancePost($pair[0])));
     }
 
     public function test_submission_unknown_preserves_manager_hold(): void
@@ -1205,6 +1258,9 @@ class NiumTransferServiceTest extends TestCase
                 return Http::response([
                     ['description' => 'General Goods Trades - Offline trade', 'purposeCode' => 'IR01811'],
                 ]);
+            }
+            if (! $this->isRemittancePost($request)) {
+                return null;
             }
             throw new ConnectionException('Unknown provider outcome.');
         });
@@ -1537,38 +1593,31 @@ class NiumTransferServiceTest extends TestCase
         );
     }
 
-    public function test_current_terminal_policy_settles_completed_and_releases_failed_or_cancelled(): void
+    public static function terminalStatuses(): array
     {
-        [, $template] = $this->makeSubmittableTransfer();
-        foreach (['completed', 'failed', 'cancelled'] as $index => $status) {
-            $transfer = $index === 0 ? $template : Transfer::query()->create([
-                ...$template->only([
-                    'user_id', 'provider_id', 'beneficiary_id', 'transfer_type', 'source_currency',
-                    'target_currency', 'source_amount', 'fee_amount', 'fee_currency', 'purpose_code',
-                ]),
-                'transfer_no' => 'TRF-TERMINAL-'.strtoupper($status),
-                'status' => 'draft',
-            ]);
-            Balance::query()->where('user_id', $transfer->user_id)->update([
-                'available_balance' => 1000,
-                'reserved_balance' => 0,
-                'ledger_balance' => 1000,
-            ]);
-            $ledger = app(LedgerService::class);
-            $ledger->reserveTransfer($transfer);
-            $transfer->update(['status' => $status]);
-            $ledger->applyTransferTerminalStatus($transfer->fresh());
+        return [['completed'], ['failed'], ['cancelled']];
+    }
 
-            $balance = Balance::query()->where('user_id', $transfer->user_id)->sole();
-            if ($status === 'completed') {
-                $this->assertSame('990.00000000', $balance->ledger_balance);
-                $this->assertSame('0.00000000', $balance->reserved_balance);
-                $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $transfer->id)->where('entry_type', 'debit')->count());
-            } else {
-                $this->assertSame('1000.00000000', $balance->available_balance);
-                $this->assertSame('0.00000000', $balance->reserved_balance);
-                $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $transfer->id)->where('entry_type', 'release')->count());
-            }
+    #[DataProvider('terminalStatuses')]
+    public function test_current_terminal_policy_settles_completed_and_releases_failed_or_cancelled(string $status): void
+    {
+        // Each lifecycle gets independent books; never reset a wallet that has
+        // posted journals in order to reuse it for another terminal scenario.
+        [, $transfer] = $this->makeSubmittableTransfer();
+        $ledger = app(LedgerService::class);
+        $this->reserveFixtureTransfer($transfer);
+        $transfer->update(['status' => $status]);
+        $ledger->applyTransferTerminalStatus($transfer->fresh());
+
+        $balance = Balance::query()->where('user_id', $transfer->user_id)->sole();
+        if ($status === 'completed') {
+            $this->assertSame('990.00000000', $balance->ledger_balance);
+            $this->assertSame('0.00000000', $balance->reserved_balance);
+            $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $transfer->id)->where('entry_type', 'debit')->count());
+        } else {
+            $this->assertSame('1000.00000000', $balance->available_balance);
+            $this->assertSame('0.00000000', $balance->reserved_balance);
+            $this->assertSame(1, LedgerEntry::query()->where('source_id', (string) $transfer->id)->where('entry_type', 'release')->count());
         }
     }
 
@@ -1590,10 +1639,9 @@ class NiumTransferServiceTest extends TestCase
         $this->assertSame('completed', $updated->status);
     }
 
-    private function makeSubmittableTransfer(array $overrides = []): array
+    private function makeSubmittableTransfer(array $overrides = [], bool $reserve = false): array
     {
-        config()->set('wallet.transfer_controls.require_admin_approval', false);
-        config()->set('services.nium.base_url', 'https://gateway.sandbox.nium.test');
+        config()->set('services.nium.base_url', 'https://gatewaysandbox.nium.com');
         config()->set('services.nium.client_id', 'client_hash_test');
         config()->set('services.nium.auth', ['mode' => 'header', 'header_name' => 'x-api-key', 'header_value' => 'test-key']);
 
@@ -1614,6 +1662,7 @@ class NiumTransferServiceTest extends TestCase
         ]);
         Balance::query()->create([
             'user_id' => $user->id, 'provider_id' => $provider->id, 'currency' => 'USD',
+            'external_account_id' => 'wallet-test', 'reserved_balance' => 0,
             'available_balance' => 1000, 'ledger_balance' => 1000, 'as_of' => now(),
         ]);
         $beneficiary = Beneficiary::query()->create([
@@ -1631,7 +1680,44 @@ class NiumTransferServiceTest extends TestCase
             'reference_text' => 'INV-TEST-001',
         ], $overrides));
 
+        // Approval tests and historical status fixtures construct their own
+        // lifecycle. Other submissions receive a real independent Admin receipt.
+        if (! array_key_exists('status', $overrides) && ! array_key_exists('external_transfer_id', $overrides)) {
+            $transfer = $this->approveFixtureTransfer($transfer);
+        }
+        if ($reserve) $this->reserveFixtureTransfer($transfer);
+
         return [$provider, $transfer->fresh(['provider', 'user', 'beneficiary', 'fxQuote'])];
+    }
+
+    private function submitWithStagingDiagnostics(IntegrationProvider $provider, Transfer $transfer): Transfer
+    {
+        $environment = $this->app->environment();
+        $this->app->detectEnvironment(fn (): string => 'staging');
+        try {
+            return app(NiumTransferService::class)->submitTransfer($provider, $transfer);
+        } finally {
+            // Keep staging-only log assertions while restoring the verified
+            // testing environment before the disposable harness cleans up.
+            $this->app->detectEnvironment(fn (): string => $environment);
+        }
+    }
+
+    private function approveFixtureTransfer(Transfer $transfer): Transfer
+    {
+        $approver = User::factory()->create(['status' => 'active']);
+        $approver->roles()->create(['role_code' => 'admin']);
+        $this->assertNotSame($transfer->user_id, $approver->id);
+        return app(TransferApprovalService::class)->approve($transfer, $approver);
+    }
+
+    private function reserveFixtureTransfer(Transfer $transfer): void
+    {
+        $account = $transfer->user->providerAccounts()->where('provider_id', $transfer->provider_id)->sole();
+        $wallet = Balance::query()->where('user_id', $transfer->user_id)->where('provider_id', $transfer->provider_id)
+            ->where('external_account_id', $account->external_account_id)->where('currency', $transfer->source_currency)->sole();
+        app(DynamicPayoutWalletSnapshot::class)->refresh($transfer->user, $wallet);
+        app(LedgerService::class)->reserveTransfer($transfer);
     }
 
     private function createApprovedHkCorporateKycProfile(User $user): void

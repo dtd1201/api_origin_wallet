@@ -220,6 +220,33 @@ final class NiumDynamicBeneficiaryOptionsTest extends TestCase
         $this->getJson($this->url($this->selection()))->assertStatus(422)->assertJsonPath('code', 'beneficiary_corridor_unsupported');
     }
 
+    public static function splitCountryOptions(): array
+    {
+        return [['HK', 'SG', 'SGD', 'LOCAL'], ['HK', 'DE', 'EUR', 'LOCAL'],
+            ['HK', 'NZ', 'NZD', 'SWIFT'], ['DE', 'AU', 'AUD', 'LOCAL']];
+    }
+
+    #[DataProvider('splitCountryOptions')]
+    public function test_authenticated_split_country_options_keep_residence_separate_from_bank_destination(
+        string $residence, string $bank, string $currency, string $rail,
+    ): void {
+        $this->customerRows = [$this->row(['destination_country' => [$bank],
+            'destination_currency' => $currency, 'payout_method' => $rail])];
+        $this->getJson($this->url($this->selection(['country_code' => $residence,
+            'destination_country' => $bank, 'destination_currency' => $currency, 'payout_method' => $rail])))
+            ->assertOk()->assertJsonPath('registration_eligible', true)
+            ->assertJsonPath('payment.dynamic_readiness', 'FINANCIAL_VALIDATION_REQUIRED')
+            ->assertJsonPath('payment_authorized', false)->assertJsonPath('confirmable', false)
+            ->assertJsonPath('registration.country_code', $residence)
+            ->assertJsonPath('registration.bank_country_code', $bank);
+        Http::assertSent(fn ($request) => str_contains($request->url(), '/api/v3/')
+            && $request['destinationCountry'] === $bank && $request['destinationCurrency'] === $currency);
+        Http::assertSent(fn ($request) => str_contains($request->url(), '/validationSchemas')
+            && $request['destinationCountry'] === $bank);
+        Http::assertNotSent(fn ($request) => $request->method() !== 'GET');
+        $this->assertDatabaseCount('beneficiaries', 0);
+    }
+
     public function test_exact_client_discovery_does_not_relax_pagination_completeness(): void
     {
         $this->inconsistentClientPaging = true;
@@ -355,13 +382,13 @@ final class NiumDynamicBeneficiaryOptionsTest extends TestCase
         $this->assertDatabaseCount('transfers', 0);
         $this->assertDatabaseCount('ledger_entries', 0);
         $this->assertDatabaseCount('beneficiaries', 0);
-        // BF36 candidate mapping remains narrow and does not inherit options readiness.
+        // Standard candidate eligibility is country-independent and does not grant payment authority.
         $candidate = new Beneficiary(['country_code' => 'HK', 'bank_country_code' => $country, 'currency' => $currency,
             'payout_method' => $method, 'beneficiary_type' => $type]);
-        $this->assertSame($country === 'BH', app(NiumStandardUsdSwiftAdmission::class)->candidate($candidate));
+        $this->assertSame($currency === 'USD' && $method === 'SWIFT' && $type === 'business', app(NiumStandardUsdSwiftAdmission::class)->candidate($candidate));
         $this->assertSame('USD', NiumTransferPolicy::SOURCE_CURRENCY);
         app(NiumTransferPolicy::class)->assertHkBusinessCustomer($this->owner);
-        if ($country === 'SG') {
+        if ($country === 'SG' && $currency === 'SGD') {
             $sg = new Beneficiary(['user_id' => $this->owner->id, 'provider_id' => $this->provider->id,
                 'country_code' => 'SG', 'bank_country_code' => 'SG', 'currency' => 'SGD', 'payout_method' => 'LOCAL',
                 'beneficiary_type' => 'individual', 'status' => 'active', 'external_beneficiary_id' => 'synthetic-existing',
@@ -372,6 +399,6 @@ final class NiumDynamicBeneficiaryOptionsTest extends TestCase
 
     public static function existingFlows(): array
     {
-        return [['HK', 'USD', 'SWIFT', 'business'], ['BH', 'USD', 'SWIFT', 'business'], ['SG', 'SGD', 'LOCAL', 'individual']];
+        return [['HK', 'USD', 'SWIFT', 'business'], ['BH', 'USD', 'SWIFT', 'business'], ['SG', 'USD', 'SWIFT', 'business'], ['SG', 'SGD', 'LOCAL', 'individual']];
     }
 }

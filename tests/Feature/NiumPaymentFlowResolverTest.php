@@ -18,7 +18,7 @@ use Tests\Support\Bf36DisposablePostgres;
 use Tests\Support\CreatesSharedWalletDynamicGraph;
 use Tests\TestCase;
 
-/** Real admission, registration and transport contracts; synthetic provider GETs only. */
+/** Real admission, registration and transport contracts; provider HTTP is always fake. */
 final class NiumPaymentFlowResolverTest extends TestCase
 {
     use Bf36DisposablePostgres, CreatesSharedWalletDynamicGraph;
@@ -28,6 +28,7 @@ final class NiumPaymentFlowResolverTest extends TestCase
     private UserProviderAccount $account;
     private Balance $wallet;
     private ?\Closure $beneficiaryEvidenceResponse = null;
+    private bool $financialFixtureEnabled = false;
 
     protected function setUp(): void
     {
@@ -56,6 +57,7 @@ final class NiumPaymentFlowResolverTest extends TestCase
             'nium_dynamic_payouts.live_automatic_dispatch_authorized' => true,
             'nium_dynamic_payouts.production_admission_mode' => 'GENERAL',
             'nium_standard_usd_swift.enabled' => true, 'nium_standard_usd_swift.authorization' => null,
+            'nium_standard_usd_swift.population_enabled' => false, 'nium_standard_usd_swift.population_authorization' => null,
             'wallet.ledger.enabled' => true, 'wallet.transfer_controls.require_admin_approval' => true,
             'wallet.transfer_controls.approval_threshold_amount' => 0,
         ]);
@@ -77,7 +79,9 @@ final class NiumPaymentFlowResolverTest extends TestCase
         $this->withoutMiddleware(AuthenticateApiToken::class)->actingAs($this->owner);
         Http::fake(function ($request) {
             OwnerFirst::outside();
-            $this->assertSame('GET', $request->method(), 'Resolution must never send a provider POST.');
+            if (! $this->financialFixtureEnabled) $this->assertSame('GET', $request->method(), 'Resolution must never send a provider POST.');
+            else $this->assertTrue($request->method() === 'GET' || ($request->method() === 'POST'
+                && preg_match('~/(quotes|remittance|remittance/validate)$~', parse_url($request->url(), PHP_URL_PATH)) === 1));
             $this->assertSame(0, DB::transactionLevel());
             $this->assertFalse(DB::connection()->getPdo()->inTransaction());
             if ($this->beneficiaryEvidenceResponse !== null && ($response = ($this->beneficiaryEvidenceResponse)($request)) !== null) {
@@ -588,6 +592,81 @@ final class NiumPaymentFlowResolverTest extends TestCase
             ->assertJsonPath('independent_admin_approval_required', true)->assertJsonPath('payment_authorized', false);
     }
 
+    private function authorizePopulation(Beneficiary $payee): void
+    {
+        $this->authorizeBh($payee);
+        $approval = config('nium_standard_usd_swift.authorization');
+        $approval['schema_version'] = 3;
+        $approval['mode'] = 'PERMANENT_POPULATION';
+        $approval['scope'] = app(NiumStandardUsdSwiftAdmission::class)->genericBusinessScope($payee);
+        $approval['reference'] = 'SYNTHETIC-BF38-population';
+        config()->set(['nium_standard_usd_swift.population_enabled' => true,
+            'nium_standard_usd_swift.population_authorization' => $approval]);
+    }
+
+    public static function genericStandardTuples(): array
+    { return [['HK', 'HK'], ['HK', 'BH'], ['HK', 'SG'], ['DE', 'NZ']]; }
+
+    #[DataProvider('genericStandardTuples')]
+    public function test_generic_standard_resolution_uses_actual_beneficiary_and_bank_countries(string $company, string $bank): void
+    {
+        $payee = $this->payee($company, 'USD', 'SWIFT', $bank);
+        $this->authorizePopulation($payee);
+        $this->resolution($payee)->assertOk()->assertJsonPath('destination_country', $bank)
+            ->assertJsonPath('pipeline', 'STANDARD')->assertJsonPath('readiness', 'CUSTOMER_SUBMIT_REQUIRED')
+            ->assertJsonPath('balance_id', $this->wallet->id)->assertJsonPath('provider_account_id', $this->account->id)
+            ->assertJsonPath('independent_admin_approval_required', true)->assertJsonPath('payment_authorized', false)
+            ->assertJsonMissingPath('endpoints.quote');
+        $projection = app(NiumStandardUsdSwiftAdmission::class)->projection($payee);
+        $this->assertTrue($projection['allowed']);
+        $this->assertSame($company, $projection['company_country']);
+        $this->assertSame($bank, $projection['destination_country']);
+        $this->assertSame('PERMANENT_POPULATION', $projection['authorization_mode']);
+    }
+
+    public function test_sg_incident_is_unavailable_under_the_existing_exact_bh_permission_but_keeps_wallet_binding(): void
+    {
+        $payee = $this->payee('HK', 'USD', 'SWIFT', 'SG');
+        $this->authorizeBh($payee);
+        $this->resolution($payee)->assertOk()->assertJsonPath('readiness', 'UNAVAILABLE')
+            ->assertJsonPath('reason_codes', ['standard_payment_admission_unavailable'])
+            ->assertJsonPath('balance_id', $this->wallet->id)->assertJsonPath('provider_account_id', $this->account->id);
+        Http::assertNothingSent();
+    }
+
+    public static function incompatibleProviderCapabilities(): array { return [['missing'], ['contradictory']]; }
+
+    #[DataProvider('incompatibleProviderCapabilities')]
+    public function test_generic_standard_rejects_missing_or_contradictory_customer_support(string $case): void
+    {
+        $payee = $this->payee('HK', 'USD', 'SWIFT', 'SG');
+        $this->authorizePopulation($payee);
+        $this->beneficiaryEvidenceResponse = function ($request) use ($case) {
+            if (str_contains($request->url(), '/api/v1/') && str_contains($request->url(), '/supportedCorridors')) {
+                return Http::response(['data' => $case === 'missing' ? [] : [[
+                    'destination_country' => ['SG'], 'destination_currency' => 'USD', 'payout_method' => 'SWIFT',
+                    'routing_code_type' => 'SWIFT', 'ignoreLookup' => true]]]);
+            }
+            return null;
+        };
+        $this->resolution($payee)->assertOk()->assertJsonPath('readiness', 'UNAVAILABLE')
+            ->assertJsonPath('reason_codes', ['standard_payment_admission_unavailable']);
+    }
+
+    public function test_generic_standard_rejects_conflicting_client_rows_without_row_order_precedence(): void
+    {
+        $payee = $this->payee('HK', 'USD', 'SWIFT', 'SG');
+        $this->authorizePopulation($payee);
+        $this->beneficiaryEvidenceResponse = static function ($request) {
+            if (! str_contains($request->url(), '/api/v3/') || ! str_contains($request->url(), '/supportedCorridors')) return null;
+            $row = ['destinationCountry' => 'SG', 'destinationCurrency' => 'USD', 'payoutMethod' => 'SWIFT',
+                'beneficiaryAccountType' => 'CORPORATE', 'customerType' => 'CORPORATE', 'customerCountry' => 'HK', 'routingCodeType' => ['SWIFT']];
+            return Http::response(['content' => [$row, [...$row, 'ignoreLookup' => true]], 'number' => 0, 'totalPages' => 1, 'totalElements' => 2]);
+        };
+        $this->resolution($payee)->assertOk()->assertJsonPath('readiness', 'UNAVAILABLE')
+            ->assertJsonPath('reason_codes', ['standard_payment_admission_unavailable']);
+    }
+
     public static function dynamicRails(): array { return [['LOCAL'], ['SWIFT']]; }
 
     public static function sharedWalletRecoveryCurrencies(): array
@@ -740,10 +819,261 @@ final class NiumPaymentFlowResolverTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_dynamic_split_country_is_unavailable(): void
+    public static function countryMappings(): array
     {
-        $this->resolution($this->payee('HK', 'GBP', 'LOCAL', 'GB'))->assertOk()
-            ->assertJsonPath('reason_codes', ['dynamic_split_country_unsupported'])->assertJsonMissingPath('endpoints.quote');
+        return [
+            'same-local' => ['GB', 'GB', 'GBP', 'LOCAL'],
+            'same-swift' => ['JP', 'JP', 'JPY', 'SWIFT'],
+            'hk-sg-local' => ['HK', 'SG', 'SGD', 'LOCAL'],
+            'hk-sg-swift' => ['HK', 'SG', 'SGD', 'SWIFT'],
+            'hk-de-local' => ['HK', 'DE', 'EUR', 'LOCAL'],
+            'hk-nz-swift' => ['HK', 'NZ', 'NZD', 'SWIFT'],
+            'de-au-local' => ['DE', 'AU', 'AUD', 'LOCAL'],
+        ];
+    }
+
+    #[DataProvider('countryMappings')]
+    public function test_provider_fixture_countries_use_one_dynamic_preparation_contract(string $residence, string $bank, string $currency, string $rail): void
+    {
+        $payee = $this->payee($residence, $currency, $rail, $bank);
+        $this->assertVerifiedPreparation($this->resolution($payee, ['pipeline' => 'DYNAMIC_VERIFIED']), $rail);
+        $scope = app(\App\Services\Nium\DynamicConfirmation\DynamicVerifiedPaymentApplication::class)->admissionScope($this->owner, [
+            'beneficiary_id' => $payee->id, 'balance_id' => $this->wallet->id, 'provider_account_id' => $this->account->id,
+            'destination_country' => $bank, 'destination_currency' => $currency, 'payout_rail' => $rail]);
+        $binding = app(NiumDynamicPayoutQuoteService::class)->admissionLocalBinding($this->owner, $payee, $this->wallet);
+        foreach ([$scope, $binding] as $bound) {
+            $this->assertSame(2, $bound['country_binding_version']);
+            $this->assertSame($residence, $bound['beneficiary_country']);
+            $this->assertSame($bank, $bound['bank_country']);
+            $this->assertSame($bank, $bound['destination_country']);
+        }
+        $registration = app(NiumBeneficiaryService::class)->receivingAccountBinding($payee);
+        $this->assertSame($residence, $registration['beneficiaryCountryCode']);
+        $this->assertSame($bank, $registration['destinationCountry']);
+        Http::assertSent(fn ($request) => str_contains($request->url(), '/api/v3/')
+            && $request['destinationCountry'] === $bank && $request['destinationCurrency'] === $currency);
+        Http::assertSent(fn ($request) => str_contains($request->url(), '/validationSchemas')
+            && $request['destinationCountry'] === $bank);
+        Http::assertNotSent(fn ($request) => $request->method() !== 'GET');
+    }
+
+    #[DataProvider('dynamicRails')]
+    public function test_split_country_details_fallback_queries_the_bank_schema(string $rail): void
+    {
+        $payee = $this->payee('HK', 'EUR', $rail, 'DE', []);
+        $this->fakeBeneficiaryDetails($payee);
+        $this->assertVerifiedPreparation($this->resolution($payee), $rail);
+        Http::assertSent(fn ($request) => str_contains($request->url(), '/validationSchemas') && $request['destinationCountry'] === 'DE');
+        $this->assertSame(0, DB::table('nium_dynamic_verified_authorities')->count());
+    }
+
+    #[DataProvider('missingSplitCapabilities')]
+    public function test_split_country_does_not_override_missing_client_or_customer_support(string $missing, string $reason): void
+    {
+        $this->beneficiaryEvidenceResponse = function ($request) use ($missing) {
+            if ($missing === 'client' && str_contains($request->url(), '/api/v3/') && str_contains($request->url(), '/supportedCorridors')) {
+                return Http::response(['content' => [], 'number' => 0, 'totalPages' => 0, 'totalElements' => 0]);
+            }
+            if ($missing === 'customer' && str_contains($request->url(), '/api/v1/') && str_contains($request->url(), '/supportedCorridors')) {
+                return Http::response(['data' => []]);
+            }
+            return null;
+        };
+        $this->resolution($this->payee('HK', 'EUR', 'LOCAL', 'DE'))->assertOk()
+            ->assertJsonPath('readiness', 'UNAVAILABLE')->assertJsonPath('reason_codes', [$reason])
+            ->assertJsonMissingPath('endpoints.quote');
+    }
+
+    public static function missingSplitCapabilities(): array
+    {
+        return [['client', 'beneficiary_corridor_unsupported'], ['customer', 'beneficiary_corridor_unsupported']];
+    }
+
+    public function test_country_aware_candidate_snapshot_is_retained_and_replayed_without_profile_reinterpretation(): void
+    {
+        $payee = $this->payee('HK', 'EUR', 'LOCAL', 'DE');
+        $scope = app(\App\Services\Nium\DynamicConfirmation\DynamicVerifiedPaymentApplication::class)->admissionScope($this->owner, [
+            'beneficiary_id' => $payee->id, 'balance_id' => $this->wallet->id, 'provider_account_id' => $this->account->id,
+            'destination_country' => 'DE', 'destination_currency' => 'EUR', 'payout_rail' => 'LOCAL']);
+        $snapshot = \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialSnapshotV2::unknown($scope,
+            \App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutAmountMode::Source, '10', str_repeat('a', 64),
+            ['USD' => 2, 'EUR' => 2], [], now()->toDateTimeImmutable());
+        $store = app(\App\Services\Nium\DynamicConfirmation\DynamicFinancialSnapshotStore::class);
+        $reference = 'country-candidate-'.\Illuminate\Support\Str::uuid();
+        $saved = $store->retain($this->owner, $reference, $snapshot);
+        $payee->update(['country_code' => 'US', 'bank_country_code' => 'CA']);
+        $this->assertSame($saved->id, $store->retain($this->owner, $reference, $snapshot)->id);
+        $this->assertSame($snapshot->fingerprint(), $store->read($this->owner, $saved->id)->financialSnapshot()->fingerprint());
+        $this->assertSame(0, DB::table('nium_dynamic_intents')->count());
+        Http::assertNothingSent();
+    }
+
+    public static function invalidDatabaseCountries(): array
+    {
+        return [['partial'], ['unknown_version'], ['string_version'], ['destination_mismatch']];
+    }
+
+    #[DataProvider('invalidDatabaseCountries')]
+    public function test_database_candidate_validator_rejects_invalid_country_extensions(string $change): void
+    {
+        $payee = $this->payee('HK', 'EUR', 'LOCAL', 'DE');
+        $scope = app(\App\Services\Nium\DynamicConfirmation\DynamicVerifiedPaymentApplication::class)->admissionScope($this->owner, [
+            'beneficiary_id' => $payee->id, 'balance_id' => $this->wallet->id, 'provider_account_id' => $this->account->id,
+            'destination_country' => 'DE', 'destination_currency' => 'EUR', 'payout_rail' => 'LOCAL']);
+        $snapshot = \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialSnapshotV2::unknown($scope,
+            \App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutAmountMode::Source, '10', str_repeat('a', 64),
+            ['USD' => 2, 'EUR' => 2], [], now()->toDateTimeImmutable())->snapshot();
+        // Direct insertion deliberately bypasses the PHP parser to exercise the database boundary.
+        if ($change === 'partial') unset($snapshot['terms']['scope']['bank_country']);
+        elseif ($change === 'unknown_version') $snapshot['terms']['scope']['country_binding_version'] = 99;
+        elseif ($change === 'string_version') $snapshot['terms']['scope']['country_binding_version'] = '2';
+        else $snapshot['terms']['scope']['destination_country'] = 'HK';
+        try {
+            DB::transaction(function () use ($scope, $snapshot): void {
+                DB::table('nium_dynamic_financial_snapshots')->insert(['id' => (string) \Illuminate\Support\Str::uuid(),
+                    'user_id' => $this->owner->id, 'provider_id' => $this->provider->id, 'provider_account_id' => $this->account->id,
+                    'balance_id' => $this->wallet->id, 'beneficiary_id' => $scope['beneficiary_id'],
+                    'reference_sha256' => hash('sha256', (string) \Illuminate\Support\Str::uuid()),
+                    'fingerprint' => \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::hash($snapshot),
+                    'schema_version' => $snapshot['version'], 'state' => $snapshot['state'],
+                    'snapshot' => json_encode($snapshot, JSON_THROW_ON_ERROR), 'financial_valid_until' => null, 'created_at' => now()]);
+            });
+            $this->fail('Database admitted an invalid country binding.');
+        } catch (\Illuminate\Database\QueryException $failure) {
+            $this->assertStringContainsString('Invalid Dynamic V2 country binding', $failure->getMessage());
+        }
+        $this->assertSame(0, DB::table('nium_dynamic_financial_snapshots')->count());
+        Http::assertNothingSent();
+    }
+
+    /** Exact authenticated fake endpoints through the real Nium evidence source, not a replacement authority. */
+    private function fakeCountryFinancialEvidence(Beneficiary $payee, ?string $unsupported = null): void
+    {
+        $this->financialFixtureEnabled = true;
+        config()->set(['services.nium.quote_endpoint' => '/api/v1/client/{clientHashId}/quotes',
+            'services.nium.wallet_balance_endpoint' => '/api/v1/client/{clientHashId}/customer/{customerHashId}/wallet/{walletHashId}']);
+        $this->beneficiaryEvidenceResponse = function ($request) use ($payee, $unsupported) {
+            $path = parse_url($request->url(), PHP_URL_PATH);
+            if ($unsupported === 'client' && str_contains($path, '/api/v3/') && str_ends_with($path, '/supportedCorridors')) {
+                return Http::response(['content' => [], 'number' => 0, 'totalPages' => 0, 'totalElements' => 0]);
+            }
+            if ($unsupported === 'customer' && str_contains($path, '/api/v1/') && str_ends_with($path, '/supportedCorridors')) {
+                return Http::response(['data' => []]);
+            }
+            if (str_ends_with($path, '/fees')) {
+                $this->assertSame('GET', $request->method());
+                return Http::response('[{"default":true,"segment":"Synthetic","status":"Active","fees":[{"authCurrency":"USD","feeCurrency":null,"feeName":"FX_MARKUP","feeValue":0.5,"fixed":false,"slabFrom":0,"slabTo":1000000,"thresholdFeeValue":0,"status":"Active","transactionCurrency":"ANY"}]}]', 200, ['Content-Type' => 'application/json']);
+            }
+            if (str_ends_with($path, '/quotes')) {
+                $this->assertSame('POST', $request->method());
+                $this->assertSame($payee->currency, $request['destinationCurrencyCode']);
+                $this->assertSame($this->account->external_customer_id, $request['customerHashId']);
+                return Http::response(['id' => 'country-quote-'.$payee->id, 'quoteType' => 'payout',
+                    'customerHashId' => $this->account->external_customer_id, 'sourceCurrencyCode' => 'USD',
+                    'destinationCurrencyCode' => $payee->currency, 'conversionSchedule' => 'immediate',
+                    'executionType' => 'at_conversion_time', 'quoteIntent' => 'EXECUTABLE', 'lockPeriod' => '5_mins',
+                    'sourceAmount' => 10, 'destinationAmount' => 20, 'netExchangeRate' => 2,
+                    'expiryTime' => now()->addMinutes(5)->toISOString()]);
+            }
+            if (str_ends_with($path, '/payout/schema')) {
+                $this->assertSame('GET', $request->method());
+                $this->assertSame($payee->destinationCountry(), $request['destinationCountry']);
+                $this->assertSame($payee->payout_method, $request['payoutMethod']);
+                return Http::response(['$schema' => 'http://json-schema.org/draft-07/schema#', 'type' => 'object',
+                    'properties' => ['payout.sourceCurrency' => ['type' => 'string', 'const' => 'USD'],
+                        'payout.sourceAmount' => ['type' => 'number', 'minimum' => 1, 'maximum' => 10000, 'maximumDecimals' => 2],
+                        'payout.destinationAmount' => ['type' => 'number', 'minimum' => 1, 'maximum' => 10000, 'maximumDecimals' => 2]],
+                    'required' => ['payout.sourceCurrency', 'payout.sourceAmount']]);
+            }
+            if (str_ends_with($path, '/remittance/validate')) {
+                $this->assertSame('POST', $request->method());
+                $this->assertSame($payee->external_beneficiary_id, $request['beneficiary']['id']);
+                return Http::response(['valid' => true, 'issues' => null]);
+            }
+            if (str_ends_with($path, '/wallet/'.$this->account->external_account_id)) {
+                $this->assertSame('GET', $request->method());
+                return Http::response([['currency' => 'USD', 'balance' => '1000', 'withHoldingBalance' => '0']]);
+            }
+            if (str_ends_with($path, '/remittance')) {
+                $this->assertSame('POST', $request->method());
+                $this->assertSame($payee->external_beneficiary_id, $request['beneficiary']['id']);
+                return Http::response(['systemReferenceNumber' => 'COUNTRYRT'.$payee->id]);
+            }
+            if (str_ends_with($path, '/transactions')) {
+                $this->assertSame('GET', $request->method());
+                $intent = \App\Models\NiumDynamicIntent::query()->where('beneficiary_id', $payee->id)->sole();
+                $outbox = $intent->outbox()->sole();
+                return Http::response(['totalPages' => '1', 'totalElements' => '1', 'content' => [[
+                    'clientHashId' => 'bf37-flow-client', 'customerHashId' => $intent->customer,
+                    'walletHashId' => $intent->source_wallet, 'authCode' => 'COUNTRYAUTH'.$payee->id,
+                    'systemReferenceNumber' => $outbox->provider_reference, 'externalId' => $outbox->operation_key,
+                    'transactionType' => 'Remittance_Debit', 'labels' => ['beneficiaryId' => $payee->external_beneficiary_id],
+                    'debit' => true, 'status' => 'PAID', 'settlementStatus' => 'Settled', 'billingCurrencyCode' => 'USD',
+                    'billingAmount' => '10', 'transactionCurrencyCode' => $payee->currency, 'transactionAmount' => '20',
+                ]]]);
+            }
+            return null;
+        };
+    }
+
+    #[DataProvider('countryMappings')]
+    public function test_real_country_evidence_quote_review_confirm_dispatch_and_recovery(string $residence, string $bank, string $currency, string $rail): void
+    {
+        $payee = $this->payee($residence, $currency, $rail, $bank);
+        $this->fakeCountryFinancialEvidence($payee);
+        $app = app(\App\Services\Nium\DynamicConfirmation\DynamicVerifiedPaymentApplication::class);
+        $input = ['provider_account_id' => $this->account->id, 'balance_id' => $this->wallet->id,
+            'beneficiary_id' => $payee->id, 'destination_country' => $bank, 'destination_currency' => $currency,
+            'payout_rail' => $rail, 'amount_mode' => 'SOURCE_AMOUNT', 'entered_amount' => '10'];
+        $instruction = new \App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutInstruction('SUPP', 'BUSINESS', 'Country binding fixture');
+        $quote = $app->quote($this->owner, $input, $instruction);
+        $this->assertSame('VERIFIED', $quote['status']);
+        $this->assertSame($residence, $quote['beneficiary_country']);
+        $this->assertSame($bank, $quote['bank_country']);
+        $review = $app->review($this->owner, [...$input, 'authority_id' => $quote['authority_id'],
+            'authority_fingerprint' => $quote['authority_fingerprint']], $instruction);
+        $this->assertSame('REVIEWED', $review['status']);
+        $execution = app(\App\Services\Nium\DynamicConfirmation\DynamicFinancialExecutionV2Service::class);
+        $reference = 'country-'.\Illuminate\Support\Str::uuid();
+        $consent = $execution->consent($this->owner, $review['authority_id'], $review['authority_fingerprint'], $reference);
+        // Keep financial commit separate from the explicit fake dispatch below.
+        config()->set('nium_dynamic_confirmation.automatic_dispatch_enabled', false);
+        try { $intent = $execution->confirm($this->owner, $consent, $review['authority_fingerprint'], $reference); }
+        finally { config()->set('nium_dynamic_confirmation.automatic_dispatch_enabled', true); }
+        $scope = \App\Services\Nium\DynamicConfirmation\DynamicFinancialExecutionV2Request::scope($intent);
+        $this->assertSame($residence, $scope['beneficiary_country']);
+        $this->assertSame($bank, $scope['destination_country']);
+        app(\App\Services\Nium\DynamicConfirmation\DynamicPayoutDispatcher::class)->dispatch($intent->financial_outbox_id);
+        $this->assertSame(1, $intent->outbox()->sole()->attempts);
+        $this->assertSame('COUNTRYRT'.$payee->id, $intent->outbox()->sole()->provider_reference);
+        // Recovery reads the retained scope even after the mutable profile changes.
+        $payee->update(['country_code' => 'US', 'bank_country_code' => 'CA']);
+        $this->travel(6)->minutes();
+        $this->reconcileNow($intent);
+        $this->assertSame('settled', $intent->outbox()->sole()->financial_state);
+        $this->reconcileNow($intent);
+        $this->assertSame(1, \App\Models\LedgerEntry::query()->where('source_id', $intent->financial_reservation_id)->where('entry_type', 'debit')->count());
+        $this->assertCount(1, Http::recorded(fn ($request) => str_ends_with(parse_url($request->url(), PHP_URL_PATH), '/remittance')));
+        Http::assertSent(fn ($request) => str_ends_with(parse_url($request->url(), PHP_URL_PATH), '/payout/schema') && $request['destinationCountry'] === $bank);
+    }
+
+    #[DataProvider('missingSplitCapabilities')]
+    public function test_direct_quote_cannot_bypass_unsupported_provider_capabilities(string $missing, string $unusedReason): void
+    {
+        $payee = $this->payee('HK', 'EUR', 'LOCAL', 'DE');
+        $this->fakeCountryFinancialEvidence($payee, $missing);
+        try {
+            app(\App\Services\Nium\DynamicConfirmation\DynamicVerifiedPaymentApplication::class)->quote($this->owner, [
+                'provider_account_id' => $this->account->id, 'balance_id' => $this->wallet->id, 'beneficiary_id' => $payee->id,
+                'destination_country' => 'DE', 'destination_currency' => 'EUR', 'payout_rail' => 'LOCAL',
+                'amount_mode' => 'SOURCE_AMOUNT', 'entered_amount' => '10'],
+                new \App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutInstruction('SUPP', 'BUSINESS', 'Country refusal fixture'));
+            $this->fail('Unsupported capabilities issued authority.');
+        } catch (RuntimeException $failure) {
+            $this->assertSame($missing === 'client' ? 'dynamic_client_corridor_not_listed' : 'dynamic_customer_corridor_not_permitted', $failure->getMessage());
+        }
+        $this->assertSame(0, DB::table('nium_dynamic_verified_authorities')->count());
+        Http::assertNotSent(fn ($request) => $request->method() === 'POST');
     }
 
     public function test_bh_registration_cannot_bypass_standard_business_authorization(): void

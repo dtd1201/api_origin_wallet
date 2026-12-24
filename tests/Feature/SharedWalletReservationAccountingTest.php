@@ -89,6 +89,26 @@ final class SharedWalletReservationAccountingTest extends TestCase
         $this->assertSharedBooks();
     }
 
+    public function test_committed_legacy_v2_recovery_preserves_original_digest_after_country_drift(): void
+    {
+        $intent = $this->dynamicGraph();
+        $document = $intent->confirmed_terms; $digest = $intent->terms_fingerprint;
+        $scope = DynamicFinancialExecutionV2Request::scope($intent);
+        $this->assertArrayNotHasKey('country_binding_version', $scope);
+        \App\Models\Beneficiary::query()->findOrFail($intent->beneficiary_id)->update(['country_code' => 'HK', 'bank_country_code' => 'SG']);
+        config()->set('nium_dynamic_confirmation.enabled', false);
+        $retry = app(DynamicFinancialExecutionV2Service::class)->confirm($this->owner, $intent->financial_consent_id,
+            $document['authority_fingerprint'], $intent->client_reference);
+        $this->assertSame($intent->id, $retry->id);
+        $this->reconcileNow($intent);
+        $this->reconcileNow($intent);
+        $this->assertSame('settled', $intent->outbox()->sole()->financial_state);
+        $this->assertSame($digest, $intent->fresh()->terms_fingerprint);
+        $this->assertSame($document, $intent->fresh()->confirmed_terms);
+        $this->assertSame(1, LedgerEntry::query()->where('source_id', $intent->financial_reservation_id)->where('entry_type', 'debit')->count());
+        $this->assertSharedBooks();
+    }
+
     public function test_standard_only_production_shaped_holds_explain_exact_reserved_balance(): void
     {
         $this->wallet->update(['ledger_balance' => '110219.42', 'available_balance' => '110219.42']);

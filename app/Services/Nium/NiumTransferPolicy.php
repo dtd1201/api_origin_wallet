@@ -74,7 +74,8 @@ final class NiumTransferPolicy
             'purpose_code' => $purpose,
             'raw_data' => $this->safeClientMetadata((array) ($validated['raw_data'] ?? [])),
         ];
-        if (strtoupper($beneficiary->destinationCountry()) !== strtoupper((string) $beneficiary->country_code)) {
+        if ($targetCurrency === 'USD' && (config('nium_standard_usd_swift.population_enabled') === true
+            || $beneficiary->country_code !== 'HK' || $beneficiary->destinationCountry() !== 'HK')) {
             $normalized['raw_data'][NiumStandardUsdSwiftAdmission::KEY] = app(NiumStandardUsdSwiftAdmission::class)
                 ->seal($beneficiary, [...$normalized, 'user_id' => $user->id, 'provider_id' => $provider->id,
                     'beneficiary_id' => $beneficiary->id]);
@@ -152,7 +153,8 @@ final class NiumTransferPolicy
                 );
             }
 
-            if (strtoupper($beneficiary->destinationCountry()) !== strtoupper((string) $beneficiary->country_code)) {
+            if (array_key_exists(NiumStandardUsdSwiftAdmission::KEY, (array) $transfer->raw_data)
+                || $beneficiary->country_code !== 'HK' || $beneficiary->destinationCountry() !== 'HK') {
                 app(NiumStandardUsdSwiftAdmission::class)->assertTransfer($transfer);
             }
             return;
@@ -271,20 +273,28 @@ final class NiumTransferPolicy
             throw new RuntimeException('Nium beneficiary must be active.');
         }
 
-        // Country mapping alone grants no new standard payout entitlement.
-        if (strtoupper($beneficiary->destinationCountry()) !== strtoupper((string) $beneficiary->country_code)) {
-            if ($targetCurrency !== 'USD') {
-                throw new RuntimeException('Cross-border receiving accounts require separately verified payout authorization.');
+        $payoutMethod = $this->payoutMethodResolver->resolve($beneficiary);
+        if ($targetCurrency === 'USD' && ($sealedStandard
+            || config('nium_standard_usd_swift.population_enabled') === true
+            || $beneficiary->country_code !== 'HK' || $beneficiary->destinationCountry() !== 'HK')) {
+            if ($beneficiary->currency !== 'USD' || $payoutMethod !== 'SWIFT'
+                || ! filled($beneficiary->external_beneficiary_id)) {
+                throw new RuntimeException('Nium Standard requires a registered USD SWIFT receiving account.');
             }
             // Store prepares evidence outside locks. Existing transfers use the
             // encrypted instruction's retained snapshot in assertTransfer below,
             // never the mutable shared cache or a provider GET.
             if (! $sealedStandard) app(NiumStandardUsdSwiftAdmission::class)->prepare($beneficiary);
+            return;
         }
 
-        $payoutMethod = $this->payoutMethodResolver->resolve($beneficiary);
+        // Retained legacy FX/SGD contracts keep their original equal-country boundary.
+        if ($beneficiary->destinationCountry() !== $beneficiary->country_code) {
+            throw new RuntimeException('Cross-border receiving accounts require separately verified payout authorization.');
+        }
 
-        if (strtoupper((string) $beneficiary->country_code) === 'SG') {
+        if ($beneficiary->country_code === 'SG' && $beneficiary->destinationCountry() === 'SG'
+            && $beneficiary->currency === 'SGD' && $payoutMethod === 'LOCAL') {
             $this->sgdLocalGate->assertCandidate($user, $provider, $beneficiary, $targetCurrency);
 
             return;

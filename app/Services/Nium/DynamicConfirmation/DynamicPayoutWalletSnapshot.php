@@ -49,26 +49,12 @@ final class DynamicPayoutWalletSnapshot
             $wallet->raw_data['provider_available_balance'] ?? null, self::revision($wallet->raw_data ?? []));
     }
 
-    /** Preserve the exact request observation AND all current wallet availability constraints. */
+    /** Original observation is provenance; current authenticated P is the funds ceiling.
+     * Final admission/own-reservation checks independently enforce the authorized debit.
+     */
     public function retained(User $user, Balance $wallet, UserProviderAccount $account, array $snapshot): void
     {
-        $this->validated($this->scope($user, $wallet, $account), $snapshot, $snapshot['available'] ?? null,
-            self::revision($wallet->raw_data ?? []));
-        $available = $this->current($user, $wallet, $account);
-        $latest = $wallet->raw_data['dynamic_authenticated_availability'];
-        if (self::sameObservation($latest, $snapshot)) return;
-        // A later authenticated refresh may replace the same shared wallet slot.
-        // Its identity is not this authority's WALLET identity. Arbitrary edits,
-        // older observations and lower availability still refuse.
-        try {
-            $authenticated = json_decode(\Illuminate\Support\Facades\Crypt::decryptString(
-                $wallet->raw_data['dynamic_authenticated_availability_sealed'] ?? ''), true, 64, JSON_THROW_ON_ERROR);
-        } catch (\Throwable) { throw new RuntimeException('dynamic_financial_terms_changed'); }
-        if (! is_array($authenticated) || ! self::sameObservation($authenticated, $latest) || $latest['requested_at'] < $snapshot['requested_at']
-            || $latest['observed_at'] < $snapshot['observed_at']
-            || \Brick\Math\BigDecimal::of($available)->isLessThan($snapshot['available'])) {
-            throw new RuntimeException('dynamic_financial_terms_changed');
-        }
+        $this->retainedWithCurrentCapacity($user, $wallet, $account, $snapshot);
     }
 
     private function validated(array $scope, mixed $snapshot, mixed $mirror, string $revision): string
@@ -97,8 +83,11 @@ final class DynamicPayoutWalletSnapshot
             $times[$key] = $time;
         }
         $at = now()->toDateTimeImmutable();
+        if ($times['expires_at'] <= $at) {
+            throw new DynamicEvidenceFailure('stale_provider_snapshot', 'dynamic_wallet_authenticated_snapshot_unavailable');
+        }
         if ($times['requested_at'] > $times['observed_at'] || $times['observed_at'] > $at
-            || $times['expires_at'] <= $at || $times['expires_at'] != $times['requested_at']->modify('+'.DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Wallet).' seconds')
+            || $times['expires_at'] != $times['requested_at']->modify('+'.DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Wallet).' seconds')
             || ! is_string($snapshot['response_sha256'] ?? null)
             || preg_match('/^[a-f0-9]{64}$/D', $snapshot['response_sha256']) !== 1) {
             throw new RuntimeException('dynamic_wallet_authenticated_snapshot_unavailable');
@@ -115,11 +104,16 @@ final class DynamicPayoutWalletSnapshot
 
     /** Called only with the original observation decrypted by the trusted financial source.
      * It validates historical provenance without granting it funds authority. Current funds
-     * require their own valid revision, exact authenticated seal and independent final R guard.
+     * require their own valid revision, exact authenticated seal and independent own-reservation funds guard.
      */
     public function forCommittedExecution(User $user, Balance $wallet, UserProviderAccount $account, array $original): void
     {
         OwnerFirst::current([$user->id]);
+        $this->retainedWithCurrentCapacity($user, $wallet, $account, $original);
+    }
+
+    private function retainedWithCurrentCapacity(User $user, Balance $wallet, UserProviderAccount $account, array $original): void
+    {
         $originalRevision = array_key_exists('local_revision', $original) ? $original['local_revision'] : 'unversioned';
         if (! is_string($originalRevision) || ($originalRevision !== 'unversioned'
             && ! \Illuminate\Support\Str::isUuid($originalRevision))) {
@@ -136,7 +130,7 @@ final class DynamicPayoutWalletSnapshot
             || $latest['requested_at'] < $original['requested_at'] || $latest['observed_at'] < $original['observed_at']) {
             throw new RuntimeException('dynamic_financial_terms_changed');
         }
-        // A lower fresh P is allowed only if the unchanged final aggregate obligation guard passes.
+        // A lower fresh P requires the final new-payment or own-reservation funds guard.
         // Neither this observation nor the old one identifies reflected provider commitments.
     }
 

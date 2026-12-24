@@ -1,5 +1,10 @@
 # Pre-Deploy Checklist
 
+This is an initial-install checklist. Existing encrypted Production releases use
+the [SEC04 deployment workflow](encrypted-environment-deployment.md); do not
+recreate persistent plaintext `.env`, rotate keys or rerun bootstrap. Runtime
+paths and the existing scheduler flock come from operator evidence, not examples.
+
 This checklist covers everything needed before deploying the API to a VPS.
 
 ## 1. Accounts You Need

@@ -87,7 +87,9 @@ final class DynamicPaymentReadService
         };
         return ['id' => $i->id,'status_contract_version' => $swift ? 'nium-dynamic-customer-status-v3' : 'nium-dynamic-customer-status-v2',
             ...($swift ? ['payout_rail' => 'SWIFT', ...S::fields($t['quoted_destination_amount'])] : []),'execution_contract_version' => 2,'client_reference' => $i->client_reference,
-            'beneficiary' => ['id' => (int) $i->beneficiary_id,'country_code' => $s['destination_country']], 'source_currency' => 'USD','destination_currency' => $i->destination_currency,
+            'beneficiary' => ['id' => (int) $i->beneficiary_id,'country_code' => $s['beneficiary_country'] ?? $s['destination_country'],
+                ...(isset($s['country_binding_version']) ? ['bank_country_code' => $s['bank_country'],
+                    'destination_country_code' => $s['destination_country']] : [])], 'source_currency' => 'USD','destination_currency' => $i->destination_currency,
             'amount_mode' => $i->amount_mode,'total_usd_debit' => $t['total_usd_debit'],'principal' => $this->money('USD',$t['principal']),
             'included_fee' => $this->money('USD',(string) $fee), 'provider_fees' => array_map(fn ($fee) => $this->money($fee['currency'],$fee['amount']),$t['fees']),
             'destination_amount' => $this->money($i->destination_currency,S::destination($t)), 'status' => $status,'provider_status' => $o->provider_status,

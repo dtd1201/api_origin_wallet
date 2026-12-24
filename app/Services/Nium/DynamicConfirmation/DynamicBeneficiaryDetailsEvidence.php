@@ -248,6 +248,8 @@ final class DynamicBeneficiaryDetailsEvidence
 
     private function scope(Beneficiary $beneficiary, UserProviderAccount $account, array $binding, array $registered): array
     {
+        $generalStandard = ($binding['standard_admission_contract'] ?? null) === \App\Services\Nium\NiumStandardUsdSwiftAdmission::CONTRACT;
+        if (isset($binding['standard_admission_contract']) && ! $generalStandard) $this->refuse();
         $environment = DynamicPayoutEnvironment::configured();
         $environment->assertBinding($binding['base_url']);
         $client = $this->nium->clientId();
@@ -260,28 +262,31 @@ final class DynamicBeneficiaryDetailsEvidence
             || $account->provider?->code !== 'nium' || $account->provider?->status !== 'active'
             || ! is_string($account->external_customer_id) || $account->external_customer_id === ''
             || ! is_string($beneficiary->external_beneficiary_id) || $beneficiary->external_beneficiary_id === ''
-            || $beneficiary->country_code !== $binding['destination_country']
+            || (array_key_exists('standard_usd_swift_bank_country', $binding) ? $beneficiary->country_code !== $binding['destination_country']
+                : ! DynamicReceivingAccountBinding::matchesCountries($beneficiary, $binding))
             || $beneficiary->currency !== $binding['destination_currency'] || $beneficiary->payout_method !== $binding['payout_method']
-            || DynamicReceivingAccountBinding::fingerprint($beneficiary) !== $binding['current_receiving_record_sha256']) $this->refuse();
+            || ($generalStandard ? DynamicReceivingAccountBinding::fingerprintWithCountries($beneficiary)
+                : DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $binding)) !== $binding['current_receiving_record_sha256']) $this->refuse();
         $path = '/api/v2/client/'.urlencode($client).'/customer/'.urlencode($account->external_customer_id)
             .'/beneficiaries/'.urlencode($beneficiary->external_beneficiary_id);
         $customerType = User::query()->findOrFail($account->user_id)->kycProfile?->applicant_type;
-        $destinationCountry = $beneficiary->country_code;
+        $destinationCountry = \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($binding) === []
+            ? $beneficiary->country_code : $beneficiary->destinationCountry();
         $beneficiaryType = $beneficiary->beneficiary_type;
         if (array_key_exists('standard_usd_swift_bank_country', $binding)) {
-            // Standard-only adapter: company HK and bank BH are separate
-            // registered facts. Bind both; preserve the legacy Dynamic contract.
-            if ($binding['standard_usd_swift_bank_country'] !== 'BH'
-                || $beneficiary->country_code !== 'HK' || $beneficiary->bank_country_code !== 'BH'
+            // The legacy adapter keeps its exact meaning; V2 Standard binds actual countries.
+            if ((! $generalStandard && ($binding['standard_usd_swift_bank_country'] !== 'BH'
+                    || $beneficiary->country_code !== 'HK' || $beneficiary->bank_country_code !== 'BH'))
+                || $binding['standard_usd_swift_bank_country'] !== $beneficiary->destinationCountry()
                 || $beneficiary->currency !== 'USD' || $beneficiary->payout_method !== 'SWIFT'
                 || ! in_array($beneficiaryType, ['business', 'company', 'corporate'], true)
-                || ($registered['beneficiaryCountryCode'] ?? null) !== 'HK'
-                || ($registered['destinationCountry'] ?? null) !== 'BH'
+                || ($registered['beneficiaryCountryCode'] ?? null) !== $beneficiary->country_code
+                || ($registered['destinationCountry'] ?? null) !== $beneficiary->destinationCountry()
                 || ($registered['destinationCurrency'] ?? null) !== 'USD'
                 || ($registered['payoutMethod'] ?? null) !== 'SWIFT'
                 // Registration uses title case; corridor/schema queries use uppercase.
                 || ($registered['beneficiaryAccountType'] ?? null) !== 'Corporate') $this->refuse();
-            $destinationCountry = 'BH';
+            $destinationCountry = $beneficiary->destinationCountry();
             $beneficiaryType = 'business';
         }
         if (! in_array($customerType, ['individual', 'business'], true)

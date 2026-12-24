@@ -138,6 +138,7 @@ final class DynamicPayoutFinancialSemantics
     {
         $context->assertUsable((string) $request->scope['owner_id'], $at);
         $s = $request->scope; $c = $context->corridor;
+        if (FinancialAuthorityV2Contract::countryBinding($s) !== FinancialAuthorityV2Contract::canonical($context->countryBinding)) self::invalid();
         foreach (['provider_id' => $context->providerId, 'provider_account_id' => $context->providerAccountId,
             'beneficiary_id' => $context->beneficiaryId, 'owner_id' => $context->beneficiary->scope->ownerUserId] as $key => $value) {
             if ((string) $s[$key] !== $value) self::invalid();

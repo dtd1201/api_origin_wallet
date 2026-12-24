@@ -48,9 +48,9 @@ final class DynamicFinancialSnapshotStore
                 || $wallet->currency !== 'USD' || $scope['wallet'] !== $wallet->external_account_id
                 || $scope['wallet'] !== $account->external_account_id || $scope['customer'] !== $account->external_customer_id
                 || $scope['receiving_account_id'] !== $beneficiary->external_beneficiary_id
-                || $scope['destination_country'] !== $beneficiary->country_code
+                || DynamicReceivingAccountBinding::matchesCountries($beneficiary, $scope) === false
                 || $scope['destination_currency'] !== $beneficiary->currency || $scope['payout_rail'] !== $beneficiary->payout_method
-                || $scope['receiving_account_sha256'] !== DynamicReceivingAccountBinding::fingerprint($beneficiary)) {
+                || $scope['receiving_account_sha256'] !== DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $scope)) {
                 throw new RuntimeException('dynamic_financial_terms_changed');
             }
             $row = new NiumDynamicFinancialSnapshot;

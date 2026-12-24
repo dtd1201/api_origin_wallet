@@ -13,27 +13,17 @@ use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountSafetyLedgerIsolationTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     protected function setUp(): void
     {
         parent::setUp();
-        // Legacy target/dispatch proof must commit before HTTP, like enrolled dispatch.
-        config(['database.connections.nium_legacy_isolation_test' => [
-            'driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true,
-        ]]);
-        DB::setDefaultConnection('nium_legacy_isolation_test');
-        $this->artisan('migrate', ['--database' => 'nium_legacy_isolation_test', '--force' => true])->assertSuccessful();
-    }
-
-    protected function tearDown(): void
-    {
-        DB::purge('nium_legacy_isolation_test');
-        parent::tearDown();
     }
 
     #[DataProvider('baselineResponses')]

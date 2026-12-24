@@ -64,8 +64,8 @@ final class NiumFinancialAuthorityEvidenceSource implements DynamicFinancialAuth
             || (int) $beneficiary->provider_id !== $s['provider_id'] || $wallet->currency !== 'USD'
             || $wallet->external_account_id !== $s['wallet'] || $account->external_customer_id !== $s['customer']
             || $beneficiary->external_beneficiary_id !== $s['receiving_account_id']
-            || DynamicReceivingAccountBinding::fingerprint($beneficiary) !== $s['receiving_account_sha256']
-            || $beneficiary->country_code !== $s['destination_country'] || $beneficiary->currency !== $s['destination_currency']
+            || DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $s) !== $s['receiving_account_sha256']
+            || DynamicReceivingAccountBinding::matchesCountries($beneficiary, $s) === false || $beneficiary->currency !== $s['destination_currency']
             || $beneficiary->payout_method !== $s['payout_rail']) C::refuse('dynamic_financial_terms_changed');
         $key = 'nium:dynamic:exact-remittance-evidence:retained-details:v3:'.($s['payout_rail'] === 'SWIFT' ? 'nium:dynamic:'.S::VERSION.':'.S::SNAPSHOT.':' : 'nium:dynamic:fx-only-authority-evidence:v1:').($admission === null ? '' : $admission->evidenceKey().':').$request->fingerprint();
         $key = 'nium:dynamic:retained:v4:'.hash('sha256', $key);
@@ -100,6 +100,7 @@ final class NiumFinancialAuthorityEvidenceSource implements DynamicFinancialAuth
             'receiving_account_sha256' => 'current_receiving_record_sha256'] as $scopeKey => $bindingKey) {
             if (($binding[$bindingKey] ?? null) !== $s[$scopeKey]) C::refuse('dynamic_financial_terms_changed');
         }
+        if (C::countryBinding($binding) !== C::countryBinding($s)) C::refuse('dynamic_financial_terms_changed');
         app(DynamicPayoutEligibility::class)->assertLocalScope($binding, $user, $beneficiary);
         $retainedDetails = $observations['details'] ?? null;
         if (isset($binding['beneficiary_customer_binding_sha256']) && ! is_array($retainedDetails)) C::refuse('dynamic_beneficiary_evidence_missing');
@@ -128,6 +129,16 @@ final class NiumFinancialAuthorityEvidenceSource implements DynamicFinancialAuth
             C::refuse('dynamic_financial_terms_changed');
         }
         if (! is_array($observations['wallet'] ?? null)) C::refuse('dynamic_authority_provider_evidence_incomplete');
+        if (! $committedExecution && DB::transactionLevel() === 0 && ! DB::connection()->getPdo()->inTransaction()) {
+            // Reusing immutable quote/fee evidence must not reuse pre-wire capacity.
+            // Refresh only outside financial transactions; later locked checks use
+            // this independently authenticated current P and the exact final D.
+            try { app(DynamicPayoutWalletSnapshot::class)->current($user, $wallet, $account); }
+            catch (\RuntimeException) {
+                app(DynamicPayoutWalletSnapshot::class)->refresh($user, $wallet);
+                $wallet->refresh();
+            }
+        }
         if ($committedExecution) {
             // Original sealed observation remains immutable provenance, never current funds authority.
             app(DynamicPayoutWalletSnapshot::class)->forCommittedExecution($user, $wallet, $account, $observations['wallet']);
@@ -157,6 +168,7 @@ final class NiumFinancialAuthorityEvidenceSource implements DynamicFinancialAuth
     {
         return C::hash(['contract' => $resolution, 'request' => $r->fingerprint(), 'quote' => $q->responseSha256,
             'schema' => $options['payout_schema_sha256'], 'corridors' => $options['customer_corridors_sha256'],
+            ...(isset($r->scope['country_binding_version']) ? ['client_catalogue' => $options['client_catalogue_sha256']] : []),
             'registration' => $registration, 'validation' => $receipt,
             ...($r->scope['payout_rail'] === 'SWIFT' ? ['charge' => S::charge(), 'disclosure' => S::DISCLOSURE] : [])]);
     }
@@ -233,7 +245,7 @@ final class NiumFinancialAuthorityEvidenceSource implements DynamicFinancialAuth
             EvidenceState::Verified, true, $details === null ? $from : C::instant($details['observed_at']),
             $details === null ? $until : C::instant($details['expires_at']), RevocationStatus::NotRevoked);
         $context = new PayoutQuoteContext($c, $payee, (string) $account->provider_id, (string) $account->id,
-            (string) $beneficiary->id, $s['receiving_account_id'], $s['receiving_account_sha256'], $s['provider_origin']);
+            (string) $beneficiary->id, $s['receiving_account_id'], $s['receiving_account_sha256'], $s['provider_origin'], C::countryBinding($s));
         $quote = PayoutRateQuote::fromJson($a['quote_body'], $a['quote_request'], $context);
         DynamicPayoutInstructionValidation::assertRetained($validation, $r, $quote, $from);
         $plan = $a['fee_observation']['common_plan']; $proof = $plan['zero_fee_provenance'];

@@ -11,6 +11,24 @@ use RuntimeException;
 /** Internal exact serialization/validation shared by the new authority boundary. */
 final class FinancialAuthorityV2Contract
 {
+    /** Optional only for historical scopes. A partial/unknown extension never downgrades to V1. */
+    public static function countryBinding(array $scope): array
+    {
+        $keys = ['country_binding_version', 'beneficiary_country', 'bank_country'];
+        $binding = array_intersect_key($scope, array_flip($keys));
+        if ($binding === []) return [];
+        self::keys($binding, $keys);
+        if ($binding['country_binding_version'] !== 2
+            || ! is_string($binding['beneficiary_country'])
+            || preg_match('/^[A-Z]{2}$/D', $binding['beneficiary_country']) !== 1
+            || ($binding['bank_country'] !== null && (! is_string($binding['bank_country'])
+                || preg_match('/^[A-Z]{2}$/D', $binding['bank_country']) !== 1))
+            || ($scope['destination_country'] ?? null) !== ($binding['bank_country'] ?? $binding['beneficiary_country'])) {
+            self::refuse('dynamic_country_binding_invalid');
+        }
+        return self::canonical($binding);
+    }
+
     public static function canonical(array $value): array
     {
         if (! array_is_list($value)) ksort($value, SORT_STRING);

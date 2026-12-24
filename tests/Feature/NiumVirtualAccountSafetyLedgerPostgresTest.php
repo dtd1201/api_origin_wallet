@@ -3,7 +3,6 @@
 namespace Tests\Feature;
 
 use App\Models\ApiRequestLog;
-use App\Models\ApiToken;
 use App\Models\IntegrationProvider;
 use App\Models\NiumVirtualAccount;
 use App\Models\NiumVirtualAccountAssignmentScope;
@@ -1144,7 +1143,7 @@ class NiumVirtualAccountSafetyLedgerPostgresTest extends TestCase
         $admin = User::factory()->create();
         $admin->roles()->create(['role_code' => 'admin']);
         $token = (string) Str::uuid();
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $admin->id, 'name' => 'pg-recovery', 'token_hash' => hash('sha256', $token),
             'expires_at' => now()->addDay(),
         ]);

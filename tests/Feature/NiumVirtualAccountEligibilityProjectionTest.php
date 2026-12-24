@@ -2,17 +2,18 @@
 
 namespace Tests\Feature;
 
-use App\Models\ApiToken;
 use App\Models\IntegrationProvider;
 use App\Models\User;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Tests\Concerns\CreatesNiumVirtualAccountApiTokens;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountEligibilityProjectionTest extends TestCase
 {
-    use RefreshDatabase;
+    use Bf36DisposablePostgres;
+    use CreatesNiumVirtualAccountApiTokens;
 
     protected function setUp(): void
     {
@@ -104,7 +105,7 @@ class NiumVirtualAccountEligibilityProjectionTest extends TestCase
             ['name' => 'Nium', 'status' => 'active'],
         );
         $plainToken = Str::random(80);
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $user->id,
             'name' => 'eligibility-test-token',
             'token_hash' => hash('sha256', $plainToken),

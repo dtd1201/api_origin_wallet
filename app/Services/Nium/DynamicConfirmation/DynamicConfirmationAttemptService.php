@@ -61,7 +61,10 @@ final class DynamicConfirmationAttemptService
     public function rejectAfterRollback(User $owner, array $input, Throwable $failure): ?array
     {
         OwnerFirst::outside();
-        if ($failure::class !== RuntimeException::class || $failure->getPrevious() !== null
+        $knownFundsRefusal = $failure::class === DynamicEvidenceFailure::class
+            && $failure->getMessage() === 'dynamic_insufficient_available_funds'
+            && in_array($failure->category, ['insufficient_local_funds', 'insufficient_provider_funds', 'unverified_commitment_inclusion'], true);
+        if (($failure::class !== RuntimeException::class && ! $knownFundsRefusal) || $failure->getPrevious() !== null
             || ! in_array($failure->getMessage(), self::SAFE_REFUSALS, true)
             || DB::transactionLevel() !== 0 || DB::connection()->getPdo()->inTransaction()) return null;
         return $this->close($owner, $input, $failure->getMessage());

@@ -23,7 +23,10 @@ final readonly class PayoutQuoteContext
         public string $externalBeneficiaryId,
         public string $receivingAccountFingerprint,
         public ?string $providerOrigin = null,
+        public array $countryBinding = [],
     ) {
+        FinancialAuthorityV2Contract::keys($countryBinding, array_keys(FinancialAuthorityV2Contract::countryBinding([
+            ...$countryBinding, 'destination_country' => $corridor->destinationCountry])));
         foreach ([$providerId, $providerAccountId, $beneficiaryId, $externalBeneficiaryId] as $id) {
             if ($id === '' || strlen($id) > 255 || trim($id) !== $id || preg_match('/[\x00-\x1F\x7F]/', $id)) {
                 throw new InvalidArgumentException('payout_identity_invalid');
@@ -58,6 +61,7 @@ final readonly class PayoutQuoteContext
 
         return [
             ...($this->providerOrigin === null ? [] : ['provider_origin' => $this->providerOrigin]),
+            ...$this->countryBinding,
             'corridor' => get_object_vars($this->corridor), 'owner' => $b->scope->ownerUserId,
             'provider_id' => $this->providerId, 'provider_account_id' => $this->providerAccountId,
             'beneficiary_id' => $this->beneficiaryId, 'external_beneficiary_id' => $this->externalBeneficiaryId,

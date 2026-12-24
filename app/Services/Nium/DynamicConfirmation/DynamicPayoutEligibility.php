@@ -229,7 +229,7 @@ final class DynamicPayoutEligibility
         $budget->check();
         $this->assertDiscoveryScope($binding, $user, $beneficiary);
         $cacheKey = 'nium:dynamic-customer-corridors:v1:'.hash('sha256', json_encode([
-            $binding, DynamicReceivingAccountBinding::fingerprint($beneficiary),
+            $binding, DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $binding),
         ], JSON_THROW_ON_ERROR));
         $cached = Cache::get($cacheKey);
         if (is_array($cached) && is_string($cached['body'] ?? null)
@@ -260,7 +260,7 @@ final class DynamicPayoutEligibility
 
         $corridors = self::corridorTuples($decoded);
         // Discovery retains incomplete observations. Execution still uses matchingRows()/select().
-        $rows = self::discoveryMatchingRows($decoded, $beneficiary->country_code, $beneficiary->currency, $beneficiary->payout_method);
+        $rows = self::discoveryMatchingRows($decoded, $binding['destination_country'], $beneficiary->currency, $beneficiary->payout_method);
         $listing = ['status' => $rows === [] ? 'NOT_LISTED' : 'LISTED', 'eligible' => false,
             'matches' => array_map(static fn (array $row): array => array_intersect_key($row, array_flip(self::CORRIDOR_FIELDS)), $rows),
             'reason_codes' => $rows === [] ? ['dynamic_customer_corridor_not_permitted'] : self::discoveryMetadataReasons($rows)];
@@ -377,7 +377,7 @@ final class DynamicPayoutEligibility
             || $account->customer_id_verified_at->isFuture() || $account->wallet_id_verified_at->isFuture()
             || (isset($binding['customer_verified_at']) && $binding['customer_verified_at'] !== $account->customer_id_verified_at->toISOString())
             || (isset($binding['wallet_verified_at']) && $binding['wallet_verified_at'] !== $account->wallet_id_verified_at->toISOString())
-            || DynamicReceivingAccountBinding::fingerprint($current) !== DynamicReceivingAccountBinding::fingerprint($beneficiary)) {
+            || DynamicReceivingAccountBinding::fingerprintForBinding($current, $binding) !== DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $binding)) {
             throw new RuntimeException('dynamic_eligibility_scope_changed');
         }
     }
@@ -407,6 +407,15 @@ final class DynamicPayoutEligibility
         // Carry it into each GET; the options pair cannot start a new window for it.
         if ($evidenceDeadline !== null) $evidenceDeadline = min($evidenceDeadline, $started->copy()->addSeconds(DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Options))->toDateTimeImmutable());
         if ($evidenceDeadline !== null) $budget = $budget->boundedBy($evidenceDeadline);
+        $countryBinding = \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($binding);
+        $catalogue = null;
+        if ($countryBinding !== []) {
+            $catalogue = app(DynamicCorridorDiscovery::class)->listing($user, $beneficiary, $binding,
+                fn () => $this->assertDiscoveryScope($binding, $user, $beneficiary), $budget);
+            if ($catalogue['status'] !== 'LISTED') throw new RuntimeException('dynamic_client_corridor_not_listed');
+            $evidenceDeadline = min($evidenceDeadline ?? new \DateTimeImmutable($catalogue['expires_at']), new \DateTimeImmutable($catalogue['expires_at']));
+            $budget = $budget->boundedBy($evidenceDeadline);
+        }
         $bodies = [];
         foreach (['customer_corridors', 'payout_schema'] as $endpoint) {
             $bodies[$endpoint] = $this->read($user, $beneficiary, $binding, $endpoint, $reference, $started,
@@ -423,7 +432,7 @@ final class DynamicPayoutEligibility
                         throw new RuntimeException('dynamic_eligibility_scope_changed');
                     }
                 }
-                $selected = self::select($body, $beneficiary->country_code, $beneficiary->currency, $legalEntity, $beneficiary->payout_method);
+                $selected = self::select($body, $binding['destination_country'], $beneficiary->currency, $legalEntity, $beneficiary->payout_method);
                 // CLEAR customer + authenticated exact V1 tuple establishes corridor
                 // support. Spend may omit the optional OAS example metadata.
             } else {
@@ -432,7 +441,7 @@ final class DynamicPayoutEligibility
                     'currency' => $beneficiary->currency,
                     'path' => $this->nium->path(NiumEntitlementEvidenceTransport::ENDPOINTS[$endpoint],
                         ['client' => $binding['client'], 'customer' => $binding['customer'], 'currencyCode' => $beneficiary->currency]),
-                    'query' => ['destinationCountry' => $beneficiary->country_code, 'payoutMethod' => $beneficiary->payout_method],
+                    'query' => ['destinationCountry' => $binding['destination_country'], 'payoutMethod' => $beneficiary->payout_method],
                 ], $mode);
                 // schemaObservation validates the exact origin, endpoint, tuple
                 // and returned dialect. A blanket origin grant supplies no evidence.
@@ -445,10 +454,17 @@ final class DynamicPayoutEligibility
             'customer_corridors_sha256' => hash('sha256', $bodies['customer_corridors']),
             'payout_schema_sha256' => hash('sha256', $bodies['payout_schema']),
             'observed_at' => now()->toISOString(), 'expires_at' => $started->copy()->addSeconds(DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Options))->toISOString(),
-            'scope' => array_intersect_key($binding, array_flip(['base_url', 'client', 'customer', 'wallet']))];
+            'scope' => array_intersect_key($binding, array_flip(['base_url', 'client', 'customer', 'wallet',
+                ...array_keys(\App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($binding)),
+                ...(isset($binding['country_binding_version']) ? ['destination_country'] : [])]))];
+        if ($catalogue !== null) {
+            $observation['client_catalogue_sha256'] = $catalogue['response_sha256'];
+            $observation['expires_at'] = \App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::utc(
+                min(new \DateTimeImmutable($observation['expires_at']), $evidenceDeadline));
+        }
         // Reusable schema/entitlement observation only. Its short local lifetime
         // is never financial validity or permission to issue verified terms.
-        Cache::put(self::retainedOptionsKey($binding, $beneficiary), $observation, $started->copy()->addSeconds(DynamicEvidenceValidityPolicy::seconds(DynamicEvidenceKind::Options)));
+        Cache::put(self::retainedOptionsKey($binding, $beneficiary), $observation, new \DateTimeImmutable($observation['expires_at']));
         return $observation;
     }
 
@@ -472,8 +488,12 @@ final class DynamicPayoutEligibility
             || ! is_string($value['expires_at'] ?? null) || ! is_string($value['observed_at'] ?? null)
             || ! is_array($value['scope'] ?? null) || ! is_array($value['currency_scales'] ?? null)
             || ! is_array($value['supported_amount_modes'] ?? null)) return null;
+        if (isset($binding['country_binding_version']) && (! is_string($value['client_catalogue_sha256'] ?? null)
+            || preg_match('/^[a-f0-9]{64}$/D', $value['client_catalogue_sha256']) !== 1)) return null;
         $scope = $value['scope'];
-        $expected = array_intersect_key($binding, array_flip(['base_url', 'client', 'customer', 'wallet']));
+        $expected = array_intersect_key($binding, array_flip(['base_url', 'client', 'customer', 'wallet',
+                ...array_keys(\App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($binding)),
+                ...(isset($binding['country_binding_version']) ? ['destination_country'] : [])]));
         ksort($scope, SORT_STRING); ksort($expected, SORT_STRING);
         try {
             $observed = new \DateTimeImmutable($value['observed_at']);
@@ -491,7 +511,7 @@ final class DynamicPayoutEligibility
         return 'nium:dynamic:candidate-options:v1:'.hash('sha256', json_encode([
             $binding['base_url'], $binding['client'], $binding['customer'], $binding['wallet'],
             (string) $binding['owner'], (int) $binding['provider_account_id'], (int) $binding['balance_id'],
-            (int) $beneficiary->id, DynamicReceivingAccountBinding::fingerprint($beneficiary),
+            (int) $beneficiary->id, DynamicReceivingAccountBinding::fingerprintForBinding($beneficiary, $binding),
         ], JSON_THROW_ON_ERROR));
     }
 
@@ -507,7 +527,7 @@ final class DynamicPayoutEligibility
         $path = $this->nium->path(NiumEntitlementEvidenceTransport::ENDPOINTS[$endpoint],
             ['client' => $binding['client'], 'customer' => $binding['customer'], 'currencyCode' => $beneficiary->currency]);
         $environment = DynamicPayoutEnvironment::configured();
-        $query = $endpoint === 'payout_schema' ? ['destinationCountry' => $beneficiary->country_code, 'payoutMethod' => $beneficiary->payout_method] : [];
+        $query = $endpoint === 'payout_schema' ? ['destinationCountry' => $binding['destination_country'], 'payoutMethod' => $beneficiary->payout_method] : [];
         if ($endpoint === 'customer_corridors') {
             $environment->assertCustomerCorridorsReadEndpoint($path, $binding['client'], $binding['customer']);
         } else {
@@ -890,11 +910,12 @@ PATTERN,
             || $account->external_customer_id !== $binding['customer']
             || $account->external_account_id !== $binding['wallet'] || $wallet->external_account_id !== $binding['wallet']
             || $currentBeneficiary->country_code !== $beneficiary->country_code
+            || $currentBeneficiary->bank_country_code !== $beneficiary->bank_country_code
             || $currentBeneficiary->currency !== $beneficiary->currency
             || $currentBeneficiary->payout_method !== $beneficiary->payout_method
             || preg_match('/^[A-Z][A-Z0-9_]*$/D', (string) $beneficiary->payout_method) !== 1
             || (isset($binding['payout_method']) && $binding['payout_method'] !== $currentBeneficiary->payout_method)
-            || (isset($binding['destination_country']) && $binding['destination_country'] !== $currentBeneficiary->country_code)
+            || (isset($binding['destination_country']) && ! DynamicReceivingAccountBinding::matchesCountries($currentBeneficiary, $binding))
             || (isset($binding['destination_currency']) && $binding['destination_currency'] !== $currentBeneficiary->currency)) {
             throw new RuntimeException('dynamic_eligibility_scope_changed');
         }

@@ -9,11 +9,15 @@ use App\Models\NiumVirtualAccountOperation;
 use App\Models\NiumVirtualAccountRequest;
 use App\Models\User;
 use App\Models\UserProviderAccount;
+use App\Services\Nium\NiumApiExchangeEvidenceStore;
+use App\Services\Nium\NiumSafeValueProjector;
 use App\Services\Nium\NiumVirtualAccountRequestIdentity;
 use Illuminate\Support\Str;
 
 trait CreatesNiumVirtualAccountLedgerFixtures
 {
+    use CreatesNiumVirtualAccountApiTokens;
+
     private function ledgerAccount(?string $walletId = null): UserProviderAccount
     {
         $provider = IntegrationProvider::query()->firstOrCreate(['code' => 'nium'], ['name' => 'Nium', 'status' => 'active']);
@@ -63,7 +67,7 @@ trait CreatesNiumVirtualAccountLedgerFixtures
         ], $attributes));
     }
 
-    private function ledgerResponseEvidence(NiumVirtualAccountRequest $request, array $response = ['uniquePaymentId' => 'VA-LEDGER-ONE'], int $status = 200): ApiRequestLog
+    private function ledgerResponseEvidence(NiumVirtualAccountRequest $request, array $response = ['uniquePaymentId' => 'VA-LEDGER-ONE'], int $status = 200, bool $currentCapture = false): ApiRequestLog
     {
         $operation = $request->operation()->firstOrFail();
         $account = $operation->providerAccount()->firstOrFail();
@@ -75,11 +79,35 @@ trait CreatesNiumVirtualAccountLedgerFixtures
             'external_reference' => $operation->operation_id, 'request_method' => 'POST',
             'request_url' => 'https://nium.test'.$endpoint, 'endpoint_path' => $endpoint,
             'request_headers' => ['x-request-id' => $request->provider_request_id],
-            'response_status' => $status, 'response_body' => $response,
+            'response_status' => $status,
+            // Current transport stores a safe diagnostic projection in JSONB; the
+            // unmodified provider JSON belongs only in encrypted raw evidence.
+            'response_body' => $currentCapture ? [
+                ...app(NiumSafeValueProjector::class)->apiResponseBody($response, $status),
+                'response_received' => true, 'no_response_received' => false,
+            ] : $response,
         ]);
+        if ($currentCapture) {
+            app(NiumApiExchangeEvidenceStore::class)->persist(
+                log: $log,
+                requestMethod: 'POST',
+                requestUrl: $log->request_url,
+                requestContentType: 'application/json',
+                responseContentType: 'application/json',
+                rawRequestBody: json_encode($snapshot['payload'], JSON_THROW_ON_ERROR),
+                rawResponseBody: json_encode($response, JSON_THROW_ON_ERROR),
+                requestHeaders: ['x-request-id' => [$request->provider_request_id]],
+                responseHeaders: [],
+                responseReceived: true,
+                assignmentTarget: 'https://nium.test'.$snapshot['endpoint'],
+            );
+
+            return $log;
+        }
         NiumApiExchangeEvidence::query()->create([
             'api_request_log_id' => $log->id, 'request_method' => 'POST',
-            // Synthetic exact-target evidence. Current live capture redacts this URL and is rejected.
+            // Historical exact-target fixtures intentionally exercise the legacy
+            // request_url fallback; current capture uses encrypted assignment_target.
             'request_url' => 'https://nium.test'.$snapshot['endpoint'],
             'raw_request_body' => json_encode($snapshot['payload'], JSON_THROW_ON_ERROR),
             'raw_response_body' => json_encode($response, JSON_THROW_ON_ERROR),

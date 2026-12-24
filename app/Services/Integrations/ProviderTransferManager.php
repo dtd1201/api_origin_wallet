@@ -34,6 +34,12 @@ class ProviderTransferManager
         $this->eligibilityService->ensureTransferCanBeSubmitted(
             $transfer->loadMissing(['provider', 'user', 'beneficiary', 'sourceBankAccount'])
         );
+        if ($provider->code === 'nium' && $transfer->source_currency === 'USD') {
+            $account = app(\App\Services\Nium\NiumProviderAccountStateService::class)->assertEligible($transfer->user);
+            $wallet = \App\Models\Balance::query()->where('user_id', $transfer->user_id)->where('provider_id', $provider->id)
+                ->where('external_account_id', $account->external_account_id)->where('currency', 'USD')->sole();
+            app(\App\Services\Nium\DynamicConfirmation\DynamicPayoutWalletSnapshot::class)->refresh($transfer->user, $wallet);
+        }
         $hold = $this->ledgerService->reserveTransfer($transfer);
         // Only the INSERTing call owns cleanup; idempotent readers do not.
         $ownedHold = $hold?->wasRecentlyCreated === true ? $hold : null;

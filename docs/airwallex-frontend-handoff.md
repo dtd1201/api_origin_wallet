@@ -62,11 +62,12 @@ AIRWALLEX_BENEFICIARY_DELETE_ENDPOINT=/api/v1/beneficiaries/{beneficiary}
 AIRWALLEX_WEBHOOK_SECRET=...
 ```
 
-After env changes on server:
-
-```bash
-php artisan optimize:clear
-```
+For an existing encrypted Production installation, environment changes require
+the explicit configuration-revision operation in
+[encrypted environment deployment](encrypted-environment-deployment.md).
+The former `optimize:clear` instruction is obsolete: it removes the active
+configuration cache and can clear shared locks. Do not use it without separately
+approved configuration recovery.
 
 Optional smoke test:
 

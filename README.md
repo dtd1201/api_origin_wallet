@@ -28,18 +28,14 @@ php artisan bank-rates:sync --source=vcb
 php artisan bank-rates:sync --source=techcombank
 ```
 
-Deploy checklist:
+Production deployments use the [encrypted environment deployment workflow](docs/encrypted-environment-deployment.md).
+The former in-place Composer/migrate/cache-clear checklist is obsolete for an
+encrypted installation. Active-release Composer and cache-clearing operations can
+remove the configuration required for unattended runtime. Bank-rate sync is a
+scheduled operation, not an automatic deployment validation step.
 
-```bash
-composer install --no-dev --optimize-autoloader
-php artisan migrate --force
-php artisan optimize:clear
-php artisan config:cache
-php artisan route:cache
-php artisan bank-rates:sync
-```
-
-Make sure the server cron runs Laravel's scheduler every minute:
+Historical initial-install cron example; preserve the actual inventoried
+Production flock wrapper and explicit release path when deploying:
 
 ```cron
 * * * * * cd /var/www/origin_wallet && php artisan schedule:run >> /dev/null 2>&1

@@ -18,6 +18,14 @@ class UserIntegrationLinkController extends Controller
 {
     use RecordsAdminAudit;
 
+    public function virtualAccounts(Request $request, User $user, IntegrationProvider $provider): JsonResponse
+    {
+        $user = $this->resolveManageableUser($user);
+
+        return app(\App\Http\Controllers\Api\User\ProviderAccountController::class)
+            ->virtualAccounts($request, $user, $provider);
+    }
+
     public function index(User $user): JsonResponse
     {
         $user = $this->resolveManageableUser($user);

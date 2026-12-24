@@ -199,7 +199,8 @@ final readonly class FinancialSnapshotV2
     {
         self::keys($scope, ['owner_id', 'provider_id', 'provider_account_id', 'balance_id', 'beneficiary_id',
             'provider_origin', 'environment', 'client', 'customer', 'wallet', 'receiving_account_id',
-            'receiving_account_sha256', 'source_currency', 'destination_country', 'destination_currency', 'payout_rail']);
+            'receiving_account_sha256', 'source_currency', 'destination_country', 'destination_currency', 'payout_rail',
+            ...array_keys(FinancialAuthorityV2Contract::countryBinding($scope))]);
         foreach (['owner_id', 'provider_id', 'provider_account_id', 'balance_id', 'beneficiary_id'] as $key) {
             if (! is_int($scope[$key]) || $scope[$key] < 1) self::invalid();
         }

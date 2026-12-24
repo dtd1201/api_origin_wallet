@@ -53,6 +53,14 @@ final class DynamicPayoutGate
 
     public static function assertWalletClear(int $providerId, string $wallet, ?string $exceptIntent = null): void
     {
+        // A Standard sender may have sent a POST without a retained acceptance.
+        // Normal pending/submitted work is deliberately not a wallet-wide fence.
+        if (\App\Models\Transfer::query()->useWritePdo()->where('provider_id', $providerId)
+            ->whereIn('status', ['submitting', 'submission_unknown'])
+            ->whereIn('raw_data->wallet->balance_id', \App\Models\Balance::query()->where('provider_id', $providerId)
+                ->where('external_account_id', $wallet)->selectRaw('CAST(id AS TEXT)'))->exists()) {
+            throw new RuntimeException('dynamic_wallet_has_unresolved_payout');
+        }
         $blocking = NiumDynamicPayoutOutbox::query()->useWritePdo()->join('nium_dynamic_intents as i', 'i.id', '=', 'nium_dynamic_payout_outbox.intent_id')
             ->where('i.provider_id', $providerId)->where('i.source_wallet', $wallet)
             ->when($exceptIntent !== null, fn ($q) => $q->where('i.id', '!=', $exceptIntent))
@@ -85,7 +93,7 @@ final class DynamicPayoutGate
             )
             ->pluck('nium_dynamic_payout_outbox.id');
         foreach ($blocking as $id) {
-            try { DynamicWalletCommitmentPolicy::assertNormalSubmitted($id, $providerId, $wallet); }
+            try { DynamicWalletCommitmentPolicy::assertNormalCommitment($id, $providerId, $wallet); }
             catch (\Throwable $e) { throw new RuntimeException('dynamic_wallet_has_unresolved_payout', 0, $e); }
         }
     }

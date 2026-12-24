@@ -3,7 +3,6 @@
 namespace Tests\Feature;
 
 use App\Models\ApiRequestLog;
-use App\Models\ApiToken;
 use App\Models\NiumVirtualAccount;
 use App\Models\NiumVirtualAccountDetail;
 use App\Models\NiumVirtualAccountOperation as Operation;
@@ -22,11 +21,13 @@ use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 use Throwable;
 
 class NiumVirtualAccountDetailServiceTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     /** @var list<Request> */
@@ -35,11 +36,6 @@ class NiumVirtualAccountDetailServiceTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        config(['database.connections.nium_details_test' => [
-            'driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true,
-        ]]);
-        DB::setDefaultConnection('nium_details_test');
-        $this->artisan('migrate', ['--database' => 'nium_details_test', '--force' => true])->assertSuccessful();
         $this->configureLedgerTarget();
         config([
             'services.nium.payment_ids_endpoint' => '/api/v2/client/{clientHashId}/customer/{customerHashId}/wallet/{walletHashId}/paymentIds',
@@ -57,7 +53,6 @@ class NiumVirtualAccountDetailServiceTest extends TestCase
             $this->assertSame('GET', $request->method());
         }
         Http::assertNotSent(fn (Request $request): bool => $request->method() !== 'GET');
-        DB::purge('nium_details_test');
         parent::tearDown();
     }
 
@@ -569,7 +564,7 @@ class NiumVirtualAccountDetailServiceTest extends TestCase
     private function token(User $user): string
     {
         $token = Str::random(80);
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $user->id, 'name' => 'details-test', 'token_hash' => hash('sha256', $token), 'expires_at' => now()->addDay(),
         ]);
 

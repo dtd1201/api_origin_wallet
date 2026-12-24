@@ -14,7 +14,24 @@ use Illuminate\Support\Facades\DB;
 /** Validates existing shared-wallet obligations. No financial authority, writes or provider I/O. */
 final class SharedWalletReservationInvariant
 {
+    public const LOCAL_ONLY = 'LOCAL_ONLY';
+    public const PROVIDER_REFLECTED_VERIFIED = 'PROVIDER_REFLECTED_VERIFIED';
+    public const PROVIDER_REFLECTION_UNVERIFIED = 'PROVIDER_REFLECTION_UNVERIFIED';
+    public const TERMINAL_ACCOUNTED = 'TERMINAL_ACCOUNTED';
+    public const AMBIGUOUS_OR_CONTRADICTORY = 'AMBIGUOUS_OR_CONTRADICTORY';
+
     public static function assertConsistent(Balance $wallet): void
+    { self::inventory($wallet); }
+
+    /**
+     * Current owned journal inventory under the caller's owner/wallet locks.
+     * Classification describes local accounting/submission only, never provider inclusion.
+     * Invalid graphs throw; a valid graph with an unknown wire outcome remains fully in U.
+     * No supported provider contract can currently issue PROVIDER_REFLECTED_VERIFIED.
+     *
+     * @return array{reserved: string, reflected: string, unreflected: string, commitments: array<string, array{classification: string, amount: string, outstanding: string}>}
+     */
+    public static function inventory(Balance $wallet): array
     {
         OwnerFirst::current([$wallet->user_id]);
         // Callers already lock the wallet after the owner. Never acquire peer owner,
@@ -51,8 +68,17 @@ final class SharedWalletReservationInvariant
             ->where('raw_data->wallet->balance_id', (string) $wallet->id)->orWhereIn('id', $transferIds))->get();
         if (array_diff($transferIds, $transfers->modelKeys()) !== []) self::refuse();
         $total = BigDecimal::zero();
+        $commitments = [];
         $books = app(LedgerService::class);
-        foreach ($transfers as $transfer) $total = $total->plus($books->outstandingReservationAmount($transfer, $wallet));
+        foreach ($transfers as $transfer) {
+            $outstanding = $books->outstandingReservationAmount($transfer, $wallet);
+            $total = $total->plus($outstanding);
+            // A never-reserved transfer is not a terminal-accounted commitment.
+            if (! $entries->contains(fn ($e) => $e->source_type === 'transfer' && $e->source_id === (string) $transfer->id)) continue;
+            $commitments['transfer:'.$transfer->id] = [
+                'classification' => self::money($outstanding)->isZero() ? self::TERMINAL_ACCOUNTED : self::standardState($transfer),
+                'amount' => (string) self::money((string) $transfer->source_amount)->toScale(8), 'outstanding' => $outstanding];
+        }
 
         $reservationIds = $entries->where('source_type', 'nium_dynamic_reservation')->pluck('source_id')->unique()->all();
         $intents = NiumDynamicIntent::query()->useWritePdo()->where('balance_id', $wallet->id)
@@ -79,9 +105,38 @@ final class SharedWalletReservationInvariant
             }
             if ($reservation->state === 'held') $total = $total->plus(self::money($reservation->amount));
             elseif (! in_array($reservation->state, ['consumed', 'released'], true)) self::refuse();
+            $commitments['nium_dynamic_reservation:'.$reservation->id] = [
+                'classification' => $reservation->state === 'held' ? self::dynamicState($intent) : self::TERMINAL_ACCOUNTED,
+                'amount' => (string) self::money($reservation->amount)->toScale(8),
+                'outstanding' => $reservation->state === 'held' ? (string) self::money($reservation->amount)->toScale(8) : '0.00000000'];
         }
         // Count each obligation once, not its hold ledger entry a second time.
         if (! $reserved->isEqualTo($total)) self::refuse();
+        // R=I+U. Neither statuses, operation references, wallet hashes nor caller flags can reduce U.
+        return ['reserved' => (string) $reserved->toScale(8), 'reflected' => '0.00000000',
+            'unreflected' => (string) $total->toScale(8), 'commitments' => $commitments];
+    }
+
+    private static function standardState(Transfer $transfer): string
+    {
+        if (in_array($transfer->status, ['submitting', 'submission_unknown'], true)) return self::AMBIGUOUS_OR_CONTRADICTORY;
+        if (in_array($transfer->status, ['draft', 'approval_required', 'approved'], true)
+            && ! filled($transfer->provider_operation_key) && ! filled($transfer->external_transfer_id)
+            && ! filled($transfer->external_payment_id) && $transfer->submitted_at === null
+            && $transfer->provider_status_at === null && ! filled($transfer->provider_status)) return self::LOCAL_ONLY;
+        return self::PROVIDER_REFLECTION_UNVERIFIED;
+    }
+
+    private static function dynamicState(NiumDynamicIntent $intent): string
+    {
+        $outbox = $intent->outbox()->useWritePdo()->first();
+        if ($outbox === null || in_array($outbox->state, ['ambiguous', 'exception'], true)
+            || $outbox->exception_code !== null || $outbox->financial_state === 'discrepancy'
+            || ($outbox->state === 'claimed' && $outbox->attempts !== 0)) return self::AMBIGUOUS_OR_CONTRADICTORY;
+        if (in_array($outbox->state, ['held', 'eligible', 'claimed'], true) && $outbox->attempts === 0
+            && $outbox->submission_started_at === null && $outbox->provider_reference === null
+            && $outbox->provider_status === null) return self::LOCAL_ONLY;
+        return self::PROVIDER_REFLECTION_UNVERIFIED;
     }
 
     private static function assertHistoricalReservation(NiumDynamicIntent $i, NiumDynamicReservation $r, Balance $wallet): void

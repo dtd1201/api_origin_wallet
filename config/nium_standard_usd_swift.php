@@ -13,6 +13,17 @@ if (is_string($authorizationJson) && trim($authorizationJson) !== '') {
     }
 }
 
+// Separate opt-in: an existing exact HK/BH approval never becomes generic.
+$populationAuthorization = null;
+$populationJson = env('NIUM_STANDARD_USD_SWIFT_POPULATION_AUTHORIZATION_JSON');
+if (is_string($populationJson) && trim($populationJson) !== '') {
+    try {
+        \App\Services\Nium\DynamicConfirmation\ExactProviderJson::decode($populationJson);
+        $decodedPopulation = json_decode($populationJson, true, 64, JSON_THROW_ON_ERROR);
+        if (is_array($decodedPopulation) && ! array_is_list($decodedPopulation)) $populationAuthorization = $decodedPopulation;
+    } catch (\JsonException | \RuntimeException) {}
+}
+
 return [
     // Emergency disable. No request-controlled override; propagate config to every process.
     'enabled' => env('NIUM_STANDARD_HK_BH_USD_SWIFT_ENABLED', false),
@@ -22,6 +33,10 @@ return [
     // BUSINESS_OWNER_APPROVED is policy authority, not verified customer fee assignment.
     // Legacy unversioned authorization retains its exact scope and validity window.
     'authorization' => $authorization,
+    // V3 PERMANENT_POPULATION requires explicit approval of genericBusinessScope().
+    // Keep these disabled/unset until operator review, including the principal-only fee policy.
+    'population_enabled' => env('NIUM_STANDARD_USD_SWIFT_POPULATION_ENABLED', false),
+    'population_authorization' => $populationAuthorization,
     // Runtime evidence lifetime, independent of permanent business authorization.
     'corridor_valid_seconds' => 3600,
 ];

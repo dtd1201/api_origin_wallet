@@ -1,9 +1,17 @@
 # VPS Deployment Guide For `api.originwallet.asia`
 
+**Existing encrypted Production installation:** the bootstrap, plaintext `.env`,
+permission rewrites and cache-clear commands below are historical initial-install
+instructions. Use [encrypted environment deployment](encrypted-environment-deployment.md)
+for releases. Do not rerun bootstrap or Composer against the active release, and
+do not remove the config cache without approved configuration recovery. Preserve
+actual service references and scheduler flock; templates do not establish them.
+
 This guide is tailored for deploying this Laravel API to a single VPS on Vultr.
 
-For the NIUM VA release on an existing VPS, follow the
-[reviewed runtime cutover and deployment commands](nium-va-production-release.md).
+For NIUM VA safety semantics, retain the
+[runtime fencing requirements](nium-va-production-release.md), while using SEC04
+for the encrypted-environment release procedure.
 Do not rerun initial bootstrap, key generation or database seeding as a release
 procedure. Keep NIUM allocation disabled and paused until that cutover is verified.
 
@@ -75,7 +83,7 @@ If you want a near one-shot setup, use the bootstrap script in this repo instead
 ```bash
 git clone <your-repo-url> /root/origin_wallet
 cd /root/origin_wallet
-DB_PASSWORD='change-this-password' \
+DB_PASSWORD='YOUR_SECURE_DB_PASSWORD' \
 APP_DOMAIN='api.originwallet.asia' \
 REPO_URL='<your-repo-url>' \
 REPO_REF='main' \

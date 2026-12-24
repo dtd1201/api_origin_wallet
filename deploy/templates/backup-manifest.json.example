@@ -1,0 +1,42 @@
+{
+  "schema": "sec05.backup.v1",
+  "authority": "backup_only",
+  "status": "DRAFT",
+  "scope": "origin-wallet-production-only",
+  "runtime_topology": "root_crontab_shared_supervisor",
+  "operation_id": "replace-with-unique-db-backup",
+  "issued_at": "REQUIRES_OPERATOR_UTC_APPROVAL",
+  "expires_at": "AT_MOST_ONE_HOUR_AFTER_ISSUE",
+  "state_dir": "/var/lib/origin-wallet-operator/backups",
+  "coordination_lock": "/var/lib/origin-wallet-deploy/deployment.lock",
+  "tmpfs_root": "/run",
+  "review": {"file": "/root/sec05-database-backup-review.json", "sha256": "REQUIRES_PRIVATE_INDEPENDENT_TARGET_REVIEW_DIGEST"},
+  "tool_sha256": {
+    "python": "REQUIRES_REVIEWED_TOOL_DIGEST",
+    "gpg": "REQUIRES_REVIEWED_TOOL_DIGEST",
+    "gpgconf": "REQUIRES_REVIEWED_TOOL_DIGEST",
+    "pg_dump": "REQUIRES_REVIEWED_TOOL_DIGEST",
+    "safety.py": "REQUIRES_INSTALLED_HELPER_DIGEST",
+    "controller.py": "REQUIRES_INSTALLED_HELPER_DIGEST",
+    "manifest.py": "REQUIRES_INSTALLED_HELPER_DIGEST",
+    "backups.py": "REQUIRES_INSTALLED_HELPER_DIGEST",
+    "runtime.py": "REQUIRES_INSTALLED_HELPER_DIGEST",
+    "production_adapters.py": "REQUIRES_INSTALLED_HELPER_DIGEST",
+    "operation_manifest.py": "REQUIRES_INSTALLED_HELPER_DIGEST",
+    "operator_workflow.py": "REQUIRES_INSTALLED_HELPER_DIGEST",
+    "mount_namespace.py": "REQUIRES_INSTALLED_HELPER_DIGEST"
+  },
+  "kind": "database",
+  "output": "/var/backups/origin_wallet/REQUIRES_UNIQUE_NAME.tar.gpg",
+  "connection": {
+    "host": "REQUIRES_VERIFIED_PRODUCTION_TLS_NAME",
+    "hostaddr": "REQUIRES_VERIFIED_PRODUCTION_IP",
+    "port": "5432",
+    "dbname": "REQUIRES_VERIFIED_PRODUCTION_DATABASE",
+    "user": "REQUIRES_EXISTING_APPROVED_BACKUP_ROLE",
+    "sslmode": "verify-full",
+    "sslrootcert": "/root/REQUIRES_EXISTING_VERIFIED_CA.pem"
+  },
+  "tls_sha256": {"sslrootcert": "REQUIRES_REVIEWED_CA_CONTENT_DIGEST"},
+  "target_identity": "REQUIRES_INDEPENDENT_PRODUCTION_TARGET_IDENTITY"
+}

@@ -36,7 +36,24 @@ final class NiumStandardUsdSwiftConfigurationTest extends TestCase
         $this->assertSame($payload, $this->loadConfiguration(json_encode($payload, JSON_THROW_ON_ERROR))['authorization']);
     }
 
-    private function loadConfiguration(string $json): array
+    #[DataProvider('invalidJsonInputs')]
+    public function test_generic_private_input_is_separate_and_fails_closed(string $json): void
+    {
+        $configuration = $this->loadConfiguration('{"schema_version":2}', $json);
+        $this->assertNull($configuration['population_authorization']);
+        $this->assertFalse($configuration['population_enabled']);
+        $this->assertSame(['schema_version' => 2], $configuration['authorization']);
+    }
+
+    public function test_generic_version_never_relabels_the_existing_approval(): void
+    {
+        $configuration = $this->loadConfiguration('{"schema_version":2}', '{"schema_version":3,"mode":"PERMANENT_POPULATION"}');
+        $this->assertSame(2, $configuration['authorization']['schema_version']);
+        $this->assertSame(3, $configuration['population_authorization']['schema_version']);
+        $this->assertFalse($configuration['population_enabled']);
+    }
+
+    private function loadConfiguration(string $json, string $populationJson = ''): array
     {
         // Isolate config loading without changing process environment or any .env file.
         $previous = Env::getRepository();
@@ -45,6 +62,7 @@ final class NiumStandardUsdSwiftConfigurationTest extends TestCase
         $property->setValue(null, $repository);
         try {
             $repository->set('NIUM_STANDARD_HK_BH_USD_SWIFT_AUTHORIZATION_JSON', $json);
+            $repository->set('NIUM_STANDARD_USD_SWIFT_POPULATION_AUTHORIZATION_JSON', $populationJson);
             return require base_path('config/nium_standard_usd_swift.php');
         } finally {
             $property->setValue(null, $previous);

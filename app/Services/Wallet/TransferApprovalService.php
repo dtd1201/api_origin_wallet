@@ -40,7 +40,8 @@ class TransferApprovalService
             return;
         }
 
-        $transfer->loadMissing('approvals');
+        // Use current receipts/actors at the service boundary, including direct submission.
+        $transfer->load('approvals.approver');
 
         $hasRejection = $transfer->approvals->contains(
             fn (TransferApproval $approval): bool => $approval->action === 'rejected'
@@ -52,8 +53,10 @@ class TransferApprovalService
 
         $hasApproval = $transfer->approvals->contains(
             fn (TransferApproval $approval): bool => $approval->action === 'approved'
-                && (! \App\Services\Nium\NiumTransferReviewService::applies($transfer)
-                    || $approval->approver_user_id !== $transfer->user_id)
+                && (! $this->requiresIndependentAdmin($transfer)
+                    || ((string) $approval->approver_user_id !== (string) $transfer->user_id
+                        && $approval->approver !== null && $approval->approver->status === 'active'
+                        && $approval->approver->isAdmin() && $approval->approver->hasPermission('transfers.approve')))
         );
 
         if (! $hasApproval) {
@@ -79,7 +82,14 @@ class TransferApprovalService
                 ->lockForUpdate()
                 ->firstOrFail();
 
+            if ($this->requiresIndependentAdmin($transfer)
+                && ((string) $approver->id === (string) $transfer->user_id || $approver->status !== 'active'
+                    || ! $approver->isAdmin() || ! $approver->hasPermission('transfers.approve'))) {
+                throw new RuntimeException('An active independent Admin with transfer approval permission is required.');
+            }
+
             if ($transfer->status === 'approved') {
+                if (! $sgdLocal) $this->ensureApprovedForSubmission($transfer);
                 if ($sgdLocal) {
                     app(\App\Services\Nium\NiumSgdLocalPayoutAuthorization::class)->assertApproved($transfer);
                 }
@@ -97,7 +107,8 @@ class TransferApprovalService
 
             if ($transfer->provider?->code === 'nium'
                 && (array_key_exists(\App\Services\Nium\NiumStandardUsdSwiftAdmission::KEY, (array) $transfer->raw_data)
-                    || app(\App\Services\Nium\NiumStandardUsdSwiftAdmission::class)->candidate($transfer->beneficiary))) {
+                    || ($transfer->target_currency === 'USD'
+                        && ($transfer->beneficiary->country_code !== 'HK' || $transfer->beneficiary->destinationCountry() !== 'HK')))) {
                 // Revalidate the sealed Standard instruction and its retained
                 // customer binding under the owner locks; no acquisition here.
                 app(\App\Services\Nium\NiumStandardUsdSwiftAdmission::class)->assertTransfer($transfer);
@@ -197,6 +208,11 @@ class TransferApprovalService
         }
 
         return (float) $left <=> (float) $right;
+    }
+
+    private function requiresIndependentAdmin(Transfer $transfer): bool
+    {
+        return strtolower((string) $transfer->provider?->code) === 'nium';
     }
 
     private function decimal(mixed $value): string

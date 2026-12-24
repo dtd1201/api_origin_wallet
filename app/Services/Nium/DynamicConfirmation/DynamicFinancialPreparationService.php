@@ -9,7 +9,6 @@ use App\Models\{Balance, Beneficiary, IntegrationProvider, KycProfile, NiumDynam
 use App\Services\Nium\FeeEvidence\DynamicFeeCalculation;
 use App\Services\Nium\{NiumDynamicFeeEvidenceService, NiumProviderAccountStateService, NiumService};
 use App\Services\Wallet\Concurrency\OwnerFirst;
-use Brick\Math\BigDecimal;
 use RuntimeException;
 
 /** Versioned nonexecutable Quote -> Review -> Confirm boundary. No transport or money writer. */
@@ -34,7 +33,7 @@ final class DynamicFinancialPreparationService
             $account = $this->accounts->assertEligibleForWallet($actor, $wallets->sole());
             [, $payee, , , $scope, $binding] = $this->current($actor, [
                 'provider_account_id' => $account->id, 'balance_id' => $wallets->sole()->id,
-                'beneficiary_id' => $beneficiary->id, 'destination_country' => $beneficiary->country_code,
+                'beneficiary_id' => $beneficiary->id, 'destination_country' => $beneficiary->destinationCountry(),
                 'destination_currency' => $beneficiary->currency, 'payout_rail' => $beneficiary->payout_method]);
             $retained = $this->eligibility->retainedOptions($binding, $actor, $payee);
             // Exactly the Quote ingress fallback. This does not assert same-currency execution support.
@@ -45,7 +44,7 @@ final class DynamicFinancialPreparationService
             return ['contract_version' => self::VERSION, 'status' => $ready ? 'CANDIDATE_ONLY' : 'UNAVAILABLE',
                 'financial_authority' => 'UNVERIFIED', 'confirmable' => false, 'dispatch' => 'DENIED',
                 ...array_intersect_key($scope, array_flip(['provider_account_id', 'balance_id', 'beneficiary_id',
-                    'source_currency', 'destination_country', 'destination_currency', 'payout_rail'])),
+                    'country_binding_version', 'beneficiary_country', 'bank_country', 'source_currency', 'destination_country', 'destination_currency', 'payout_rail'])),
                 'currency_scales' => $ready ? $scales : [], 'supported_amount_modes' => $ready ? $modes : [],
                 'reason_codes' => $ready ? [] : ['dynamic_payout_amount_precision_unsupported']];
         });
@@ -75,9 +74,8 @@ final class DynamicFinancialPreparationService
             $snapshot = FinancialSnapshotV2::unknown($scope, $mode, $request['entered_amount'],
                 self::instructionFingerprint($instruction), $scales, $references, now()->toDateTimeImmutable());
             $this->assertInput($snapshot, $request, $instruction);
-            if ($mode === PayoutAmountMode::Source
-                && BigDecimal::of($wallet->available_balance)->isLessThan($snapshot->snapshot()['terms']['input_amount'])) {
-                throw new RuntimeException('dynamic_insufficient_available_funds');
+            if ($mode === PayoutAmountMode::Source) {
+                SharedWalletFundsPolicy::assertLocal($wallet, $snapshot->snapshot()['terms']['input_amount']);
             }
             // Unknown fees stop here: no FX, validation, wallet refresh or provider fee request.
             $row = $this->snapshots->retain($user, $request['client_reference'], $snapshot);
@@ -145,12 +143,14 @@ final class DynamicFinancialPreparationService
             'environment' => $environment->identity, 'client' => $this->nium->clientId(),
             'customer' => $account->external_customer_id, 'wallet' => $wallet->external_account_id,
             'receiving_account_id' => $beneficiary->external_beneficiary_id,
-            'receiving_account_sha256' => DynamicReceivingAccountBinding::fingerprint($beneficiary),
-            'source_currency' => 'USD', 'destination_country' => $beneficiary->country_code,
+            ...DynamicReceivingAccountBinding::countries($beneficiary),
+            'receiving_account_sha256' => DynamicReceivingAccountBinding::fingerprintWithCountries($beneficiary),
+            'source_currency' => 'USD', 'destination_country' => $beneficiary->destinationCountry(),
             'destination_currency' => $beneficiary->currency, 'payout_rail' => $beneficiary->payout_method];
         $binding = ['base_url' => $scope['provider_origin'], 'client' => $scope['client'], 'owner' => (string) $user->id,
             'provider_account_id' => $account->id, 'beneficiary_id' => $beneficiary->id, 'balance_id' => $wallet->id,
             'customer' => $scope['customer'], 'wallet' => $scope['wallet'],
+            ...DynamicReceivingAccountBinding::countries($beneficiary),
             'destination_country' => $scope['destination_country'], 'destination_currency' => $scope['destination_currency'],
             'payout_method' => $scope['payout_rail']];
         $this->eligibility->assertLocalScope($binding, $user, $beneficiary);
@@ -238,6 +238,7 @@ final class DynamicFinancialPreparationService
             'financial_fingerprint' => $snapshot->fingerprint(), 'instruction_fingerprint' => $terms['instruction_sha256'],
             'provider_account_id' => $scope['provider_account_id'], 'balance_id' => $scope['balance_id'],
             'beneficiary_id' => $scope['beneficiary_id'], 'source_currency' => 'USD',
+            ...\App\Domain\Nium\DynamicMultiCurrency\Financial\FinancialAuthorityV2Contract::countryBinding($scope),
             'destination_country' => $scope['destination_country'], 'destination_currency' => $scope['destination_currency'],
             'payout_rail' => $scope['payout_rail'], 'amount_mode' => $terms['amount_mode'], 'entered_amount' => $terms['input_amount'],
             'fx_requirement' => $snapshot->snapshot()['fx_requirement'], 'financial_valid_until' => $terms['valid_until'],

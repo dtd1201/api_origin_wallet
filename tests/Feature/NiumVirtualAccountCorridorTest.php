@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Models\ApiToken;
 use App\Models\NiumApiExchangeEvidence;
 use App\Models\NiumVirtualAccount;
 use App\Models\NiumVirtualAccountOperation as Operation;
@@ -19,10 +18,12 @@ use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Concerns\CreatesNiumVirtualAccountLedgerFixtures;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumVirtualAccountCorridorTest extends TestCase
 {
+    use Bf36DisposablePostgres;
     use CreatesNiumVirtualAccountLedgerFixtures;
 
     private const BODY = ['accountCategory' => 'SELF_FUNDING_ACCOUNT', 'bankName' => 'JPM_SG', 'currencyCode' => 'USD'];
@@ -30,11 +31,6 @@ class NiumVirtualAccountCorridorTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        config(['database.connections.nium_corridor_test' => [
-            'driver' => 'sqlite', 'database' => ':memory:', 'foreign_key_constraints' => true,
-        ]]);
-        DB::setDefaultConnection('nium_corridor_test');
-        $this->artisan('migrate', ['--database' => 'nium_corridor_test', '--force' => true])->assertSuccessful();
         $this->configureLedgerTarget();
         config([
             'services.nium.auth' => ['mode' => 'header', 'header_name' => 'x-api-key', 'header_value' => 'synthetic-key'],
@@ -51,7 +47,8 @@ class NiumVirtualAccountCorridorTest extends TestCase
 
     protected function tearDown(): void
     {
-        DB::purge('nium_corridor_test');
+        // Restore the test-only environment switch before the guarded BF36 cleanup.
+        $this->app->instance('env', 'testing');
         parent::tearDown();
     }
 
@@ -60,7 +57,7 @@ class NiumVirtualAccountCorridorTest extends TestCase
         $account = $this->ledgerAccount();
         $account->user->profile()->create(['user_type' => 'business', 'country_code' => 'HK']);
         $token = Str::random(80);
-        ApiToken::query()->create([
+        $this->createVirtualAccountApiToken([
             'user_id' => $account->user_id, 'name' => 'corridor-routing-test',
             'token_hash' => hash('sha256', $token), 'expires_at' => now()->addDay(),
         ]);
