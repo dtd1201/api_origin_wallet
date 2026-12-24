@@ -122,8 +122,6 @@ final class NiumPaymentFlowResolver
         } catch (Throwable) {
             return $this->unavailable($result, 'customer_or_wallet_unavailable');
         }
-        $sgd = $payee->country_code === 'SG' && $payee->destinationCountry() === 'SG'
-            && $payee->currency === 'SGD' && $method === 'LOCAL';
         if ($payee->currency === 'USD') {
             if ($preference === 'DYNAMIC_VERIFIED') return $this->unavailable($result, 'same_currency_dynamic_unsupported');
             $result = [...$result, 'pipeline' => 'STANDARD', 'independent_admin_approval_required' => true];
@@ -140,17 +138,8 @@ final class NiumPaymentFlowResolver
                 return $this->unavailable($result, 'standard_payment_admission_unavailable');
             }
         }
-        if ($sgd && $preference !== 'DYNAMIC_VERIFIED') {
-            $result = [...$result, 'pipeline' => 'STANDARD_SGD_LOCAL', 'independent_admin_approval_required' => true,
-                'endpoints' => $this->standardEndpoints($base, true)];
-            if (! app(NiumSgdLocalCugScope::class)->canPrepare($payee)) {
-                return $this->unavailable($result, 'sgd_local_admission_unavailable');
-            }
-            $admission = NiumSgdLocalPayoutGate::admission($payee);
-            if (! $admission['preparation_allowed']) return $this->unavailable($result, 'sgd_local_preparation_unavailable');
-            return [...$result, 'readiness' => 'STANDARD_REVIEW_REQUIRED', 'next_action' => 'REVIEW_STANDARD_SGD',
-                'reason_codes' => ['existing_sgd_execution_controls_apply']];
-        }
+        // Fresh non-USD payments, including SGD LOCAL, use the existing Dynamic
+        // admission below. An explicit Standard selection must remain unavailable.
         if ($preference === 'STANDARD') return $this->unavailable($result, 'standard_currency_or_corridor_unsupported');
         if (! in_array($method, ['LOCAL', 'SWIFT'], true) || $payee->payout_method !== $method) {
             return $this->unavailable($result, 'dynamic_payout_method_unsupported');

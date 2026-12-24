@@ -41,15 +41,6 @@ final class NiumSgdLocalPayoutWorkflow
         $candidate->setRelation('user', $user)->setRelation('beneficiary', $beneficiary);
         $diagnostics?->stage('prepare_scope');
         $this->scope->assertTransfer($candidate);
-        $diagnostics?->stage('prepare_purpose');
-        $this->assertPurpose($candidate);
-        if ($refreshFunding) {
-            $this->prepareFunding($candidate, $diagnostics);
-        }
-        $diagnostics?->stage('prepare_principal');
-        $this->assertPrincipalAvailable($candidate);
-        $diagnostics?->stage('prepare_candidate_gate');
-        $this->gate->assertCandidate($user, $candidate->provider, $beneficiary, 'SGD');
         $diagnostics?->stage('prepare_fee_expectation');
         if (NiumPayoutFxLockContract::decimal($input['expected_fee_amount']) !== '0' || $input['expected_fee_currency'] !== 'USD') {
             $this->invalid('The stated business expectation is a zero USD fee. Unexpected charges require a new review.');
@@ -58,8 +49,8 @@ final class NiumSgdLocalPayoutWorkflow
         $intent = $this->intent($candidate);
 
         $diagnostics?->stage('prepare_persistence');
-        return OwnerFirst::users([$user->id], function () use ($user, $candidate, $input, $intent): Transfer {
-            // Serialize idempotency claims per customer; distinct client references are distinct payments.
+        $existing = OwnerFirst::users([$user->id], function () use ($user, $candidate, $input, $intent): Transfer {
+            // Serialize existing-reference recovery per customer before rejecting fresh instructions.
             User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
             $existing = $user->transfers()->where('provider_id', $candidate->provider_id)
                 ->where('client_reference', $input['client_reference'])->first();
@@ -72,22 +63,21 @@ final class NiumSgdLocalPayoutWorkflow
                 return $existing;
             }
 
-            return $user->transfers()->create([
-                'provider_id' => $candidate->provider_id, 'beneficiary_id' => $candidate->beneficiary_id,
-                'transfer_no' => 'TRF-'.Str::upper(Str::random(12)), 'client_reference' => $input['client_reference'],
-                'transfer_type' => 'payout', 'source_currency' => $candidate->source_currency, 'target_currency' => $candidate->target_currency,
-                'source_amount' => NiumSgdLocalCugScope::principal($candidate->source_amount), 'target_amount' => null,
-                'fee_amount' => 0, 'fee_currency' => $candidate->source_currency,
-                'purpose_code' => $candidate->purpose_code, 'reference_text' => $input['reference_text'] ?? null, 'status' => 'draft',
-                'raw_data' => ['sgd_local_workflow' => [
-                    'version' => 1, 'release' => NiumSgdLocalCugScope::RELEASE, 'state' => 'draft',
-                    'maker_user_id' => $user->id, 'intent' => $intent,
-                    'expected_fee' => ['amount' => '0', 'currency' => 'USD', 'basis' => 'user_expectation'],
-                    'provider_fee_status' => 'unavailable',
-                    'business_policy' => app(NiumPayoutFinancialControls::class)->businessPolicy($candidate),
-                ]],
-            ]);
+            $this->invalid('New legacy SGD LOCAL payments are unavailable. Use the Dynamic payment workflow.');
         });
+        // Only a matching persisted instruction may reach provider-backed checks
+        // or funding refresh. Keep provider I/O outside the serialized lookup.
+        $diagnostics?->stage('prepare_purpose');
+        $this->assertPurpose($candidate);
+        if ($refreshFunding) {
+            $this->prepareFunding($candidate, $diagnostics);
+        }
+        $diagnostics?->stage('prepare_principal');
+        $this->assertPrincipalAvailable($candidate);
+        $diagnostics?->stage('prepare_candidate_gate');
+        $this->gate->assertCandidate($user, $candidate->provider, $beneficiary, 'SGD');
+
+        return $existing;
     }
 
     /** Prepare a review only: never authorize, approve, reserve funds or dispatch. */

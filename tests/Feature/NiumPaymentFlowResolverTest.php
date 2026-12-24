@@ -729,22 +729,57 @@ final class NiumPaymentFlowResolverTest extends TestCase
             ->assertJsonPath('endpoints.confirmation_outcome.method', 'GET');
     }
 
-    public function test_sgd_defaults_to_existing_standard_pipeline_and_keeps_its_hold(): void
+    public function test_sgd_auto_uses_existing_dynamic_admission_without_changing_controls(): void
     {
         $payee = $this->payee('SG', 'SGD', 'LOCAL');
         $before = [config('services.nium.sgd_local_zero_fee'), config('nium_dynamic_confirmation')];
-        $this->resolution($payee)->assertOk()->assertJsonPath('pipeline', 'STANDARD_SGD_LOCAL')
-            ->assertJsonPath('payment_authorized', false)->assertJsonPath('verified_quote_required', false)
-            ->assertJsonPath('independent_admin_approval_required', true)->assertJsonMissingPath('endpoints.confirm');
+        $this->assertVerifiedPreparation($this->resolution($payee), 'LOCAL');
         $this->assertSame($before, [config('services.nium.sgd_local_zero_fee'), config('nium_dynamic_confirmation')]);
+    }
+
+    public function test_sgd_explicit_dynamic_selection_remains_valid(): void
+    {
+        $this->assertVerifiedPreparation($this->resolution($this->payee('SG', 'SGD', 'LOCAL'), ['pipeline' => 'DYNAMIC_VERIFIED']), 'LOCAL');
+    }
+
+    public function test_fresh_sgd_explicit_standard_is_unavailable_without_overriding_the_selection(): void
+    {
+        $this->resolution($this->payee('SG', 'SGD', 'LOCAL'), ['pipeline' => 'STANDARD'])->assertOk()
+            ->assertJsonPath('pipeline', 'UNSUPPORTED')->assertJsonPath('readiness', 'UNAVAILABLE')
+            ->assertJsonPath('reason_codes', ['standard_currency_or_corridor_unsupported'])
+            ->assertJsonPath('next_action', 'NONE')->assertJsonPath('payment_authorized', false)
+            ->assertJsonPath('endpoints', []);
         Http::assertNothingSent();
     }
 
-    public function test_sgd_dynamic_requires_explicit_selection(): void
+    public static function unavailableSgdEvidence(): array
     {
-        $this->resolution($this->payee('SG', 'SGD', 'LOCAL'), ['pipeline' => 'DYNAMIC_VERIFIED'])->assertOk()
-            ->assertJsonPath('pipeline', 'DYNAMIC_VERIFIED')->assertJsonPath('readiness', 'VERIFIED_QUOTE_REQUIRED')
-            ->assertJsonMissingPath('endpoints.create')->assertJsonPath('payment_authorized', false);
+        return [['registration_missing'], ['registration_changed'], ['dispatch_disabled'], ['client_corridor_unsupported'],
+            ['customer_corridor_unsupported']];
+    }
+
+    #[DataProvider('unavailableSgdEvidence')]
+    public function test_sgd_auto_never_falls_back_to_legacy_when_dynamic_evidence_is_unavailable(string $case): void
+    {
+        $payee = $this->payee('SG', 'SGD', 'LOCAL');
+        if ($case === 'registration_missing') ApiRequestLog::query()->where('operation', 'beneficiary_create')->update(['is_success' => false]);
+        if ($case === 'registration_changed') $payee->update(['account_number' => '9999999999']);
+        if ($case === 'dispatch_disabled') config()->set('nium_dynamic_confirmation.automatic_dispatch_enabled', false);
+        if (in_array($case, ['client_corridor_unsupported', 'customer_corridor_unsupported'], true)) {
+            $this->beneficiaryEvidenceResponse = static function ($request) use ($case) {
+                if (! str_contains($request->url(), '/supportedCorridors')) return null;
+                if ($case === 'client_corridor_unsupported' && str_contains($request->url(), '/api/v3/')) {
+                    return Http::response(['content' => [], 'number' => 0, 'totalPages' => 0, 'totalElements' => 0]);
+                }
+                if ($case === 'customer_corridor_unsupported' && str_contains($request->url(), '/api/v1/')) {
+                    return Http::response(['data' => []]);
+                }
+                return null;
+            };
+        }
+        $this->resolution($payee)->assertOk()->assertJsonPath('pipeline', 'DYNAMIC_VERIFIED')
+            ->assertJsonPath('readiness', 'UNAVAILABLE')->assertJsonPath('next_action', 'NONE')
+            ->assertJsonPath('payment_authorized', false)->assertJsonPath('endpoints', []);
     }
 
     public function test_saved_sgd_transfer_cannot_switch_to_dynamic(): void
@@ -758,6 +793,60 @@ final class NiumPaymentFlowResolverTest extends TestCase
             ->assertJsonMissingPath('endpoints.quote');
         $this->resolution($payee, ['client_reference' => 'bf37-saved', 'pipeline' => 'DYNAMIC_VERIFIED'])->assertOk()
             ->assertJsonPath('transfer_id', $transfer->id)->assertJsonMissingPath('endpoints.create');
+        foreach (['AUTO', 'STANDARD'] as $preference) {
+            $this->resolution($payee, ['client_reference' => 'bf37-saved', 'pipeline' => $preference])->assertOk()
+                ->assertJsonPath('pipeline', 'STANDARD_SGD_LOCAL')->assertJsonPath('readiness', 'EXISTING_TRANSFER')
+                ->assertJsonPath('transfer_id', $transfer->id)->assertJsonPath('next_action', 'VIEW_TRANSFER')
+                ->assertJsonMissingPath('endpoints.create')->assertJsonMissingPath('endpoints.quote');
+        }
+        Http::assertNothingSent();
+    }
+
+    public function test_sgd_dynamic_pending_and_committed_confirmation_recovery_precedes_fresh_selection(): void
+    {
+        $payee = $this->payee('SG', 'SGD', 'LOCAL');
+        $this->fakeCountryFinancialEvidence($payee);
+        $payments = app(\App\Services\Nium\DynamicConfirmation\DynamicVerifiedPaymentApplication::class);
+        $input = ['provider_account_id' => $this->account->id, 'balance_id' => $this->wallet->id,
+            'beneficiary_id' => $payee->id, 'destination_country' => 'SG', 'destination_currency' => 'SGD',
+            'payout_rail' => 'LOCAL', 'amount_mode' => 'SOURCE_AMOUNT', 'entered_amount' => '10'];
+        $instruction = new \App\Domain\Nium\DynamicMultiCurrency\Financial\PayoutInstruction('SUPP', 'BUSINESS', 'Recovery fixture');
+        $quote = $payments->quote($this->owner, $input, $instruction);
+        $this->assertSame('VERIFIED', $quote['status']);
+        $review = $payments->review($this->owner, [...$input, 'authority_id' => $quote['authority_id'],
+            'authority_fingerprint' => $quote['authority_fingerprint']], $instruction);
+        $this->assertSame('REVIEWED', $review['status']);
+        $reference = 'bf3904-'.\Illuminate\Support\Str::uuid();
+        $confirmation = [...$input, 'instruction' => ['purpose_code' => 'SUPP', 'source_of_funds' => 'BUSINESS', 'comment' => 'Recovery fixture'],
+            'authority_id' => $review['authority_id'], 'authority_fingerprint' => $review['authority_fingerprint'],
+            'review_fingerprint' => $review['review_fingerprint'], 'accepted' => true, 'client_reference' => $reference];
+        $attempts = app(\App\Services\Nium\DynamicConfirmation\DynamicConfirmationAttemptService::class);
+        $this->assertSame('PENDING', $attempts->begin($this->owner, $confirmation)['outcome']);
+        $this->assertDatabaseCount('nium_dynamic_intents', 0);
+
+        foreach ([false, true] as $committed) {
+            if ($committed) {
+                $execution = app(\App\Services\Nium\DynamicConfirmation\DynamicFinancialExecutionV2Service::class);
+                $consent = $execution->consent($this->owner, $review['authority_id'], $review['authority_fingerprint'], $reference);
+                config()->set('nium_dynamic_confirmation.automatic_dispatch_enabled', false);
+                $execution->confirm($this->owner, $consent, $review['authority_fingerprint'], $reference);
+                $this->assertSame('COMMITTED', $attempts->outcome($this->owner, $reference)['outcome']);
+                $this->assertDatabaseCount('nium_dynamic_intents', 1);
+            }
+            $before = $this->financialState();
+            $requests = Http::recorded()->count();
+            foreach (['AUTO', 'STANDARD', 'DYNAMIC_VERIFIED'] as $preference) {
+                $this->getJson('/api/user/users/'.$this->owner->id.'/nium/payment-flow?'.http_build_query([
+                    'beneficiary_id' => $payee->id, 'client_reference' => $reference, 'pipeline' => $preference,
+                ]))->assertOk()->assertJsonPath('pipeline', 'DYNAMIC_VERIFIED')
+                    ->assertJsonPath('readiness', 'CONFIRMATION_OUTCOME_REQUIRED')
+                    ->assertJsonPath('next_action', 'GET_CONFIRMATION_OUTCOME')
+                    ->assertJsonPath('endpoints.confirmation_outcome.query.client_reference', $reference)
+                    ->assertJsonMissingPath('endpoints.create')->assertJsonMissingPath('endpoints.quote');
+            }
+            $this->assertSame($before, $this->financialState());
+            $this->assertSame($requests, Http::recorded()->count());
+        }
     }
 
     public function test_unsupported_same_currency_remains_unavailable(): void
@@ -1040,6 +1129,18 @@ final class NiumPaymentFlowResolverTest extends TestCase
         config()->set('nium_dynamic_confirmation.automatic_dispatch_enabled', false);
         try { $intent = $execution->confirm($this->owner, $consent, $review['authority_fingerprint'], $reference); }
         finally { config()->set('nium_dynamic_confirmation.automatic_dispatch_enabled', true); }
+        // Historical/internal confirmed intents can exist without an attempt row.
+        $this->assertDatabaseCount('nium_dynamic_confirmation_attempts', 0);
+        $beforeRecovery = $this->financialState();
+        $requestsBeforeRecovery = Http::recorded()->count();
+        $this->getJson('/api/user/users/'.$this->owner->id.'/nium/payment-flow?'.http_build_query([
+            'beneficiary_id' => $payee->id, 'client_reference' => $reference, 'pipeline' => 'STANDARD',
+        ]))->assertOk()->assertJsonPath('pipeline', 'DYNAMIC_VERIFIED')
+            ->assertJsonPath('readiness', 'CONFIRMATION_OUTCOME_REQUIRED')
+            ->assertJsonPath('next_action', 'GET_CONFIRMATION_OUTCOME')
+            ->assertJsonMissingPath('endpoints.create')->assertJsonMissingPath('endpoints.quote');
+        $this->assertSame($beforeRecovery, $this->financialState());
+        $this->assertSame($requestsBeforeRecovery, Http::recorded()->count());
         $scope = \App\Services\Nium\DynamicConfirmation\DynamicFinancialExecutionV2Request::scope($intent);
         $this->assertSame($residence, $scope['beneficiary_country']);
         $this->assertSame($bank, $scope['destination_country']);

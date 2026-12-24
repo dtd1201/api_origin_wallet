@@ -57,19 +57,15 @@ final class NiumStandardTransferAdapter
             $selected = $customer->transfers()->findOrFail($input['transfer_id']);
             abort_unless($existing?->id === $selected->id, 409, 'The preparation and client reference do not match.');
         }
-        if ($existing !== null) {
-            $diagnostics->stage('existing_instruction');
-            $this->assertInput($existing, $input);
-            abort_unless(in_array($existing->status, ['draft', 'approval_required', 'approved'], true)
-                && $existing->provider_operation_key === null
-                && ! filled($existing->external_transfer_id) && ! filled($existing->external_payment_id), 409, 'Review the saved payment status; this instruction cannot acquire new terms.');
+        if ($existing === null) {
+            throw ValidationException::withMessages(['payout' => 'New legacy SGD LOCAL payments are unavailable. Use the Dynamic payment workflow.']);
         }
-        $candidate = $existing ?? new Transfer([
-            'user_id' => $customer->id, 'provider_id' => $provider->id, 'beneficiary_id' => $beneficiary->id,
-            'transfer_type' => 'payout', 'source_currency' => 'USD', 'target_currency' => 'SGD',
-            'source_amount' => $input['source_amount'], 'purpose_code' => $input['purpose_code'],
-            'client_reference' => $input['client_reference'], 'reference_text' => $input['reference_text'],
-        ]);
+        $diagnostics->stage('existing_instruction');
+        $this->assertInput($existing, $input);
+        abort_unless(in_array($existing->status, ['draft', 'approval_required', 'approved'], true)
+            && $existing->provider_operation_key === null
+            && ! filled($existing->external_transfer_id) && ! filled($existing->external_payment_id), 409, 'Review the saved payment status; this instruction cannot acquire new terms.');
+        $candidate = $existing;
         $candidate->setRelation('user', $customer)->setRelation('provider', $provider)->setRelation('beneficiary', $beneficiary);
         $diagnostics->stage('candidate_scope');
         $this->scope->assertTransfer($candidate);
@@ -77,7 +73,7 @@ final class NiumStandardTransferAdapter
         $diagnostics->stage('financial_terms_preflight');
         $this->verifiedTerms($candidate);
         $transfer = $this->workflow->prepareReview($customer, [
-            ...$input, 'transfer_id' => $existing?->id,
+            ...$input, 'transfer_id' => $existing->id,
             'preparation_id' => $input['preparation_id'] ?? Str::uuid()->toString(),
             'source_currency' => 'USD', 'target_currency' => 'SGD',
             // The expectation alone grants nothing; financial controls require an applicable authorization.

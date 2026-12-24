@@ -6,16 +6,18 @@ use App\Models\IntegrationProvider;
 use App\Models\User;
 use App\Models\UserProviderAccount;
 use App\Services\Nium\NiumPayoutFxLockService;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Tests\Support\Bf36DisposablePostgres;
 use Tests\TestCase;
 
 class NiumPayoutFxLockServiceTest extends TestCase
 {
-    use RefreshDatabase;
+    use Bf36DisposablePostgres;
 
     public function test_create_lock_preserves_legacy_payout_fx_audit_contract(): void
     {
+        Http::preventStrayRequests();
+
         $provider = IntegrationProvider::query()->create([
             'code' => 'nium',
             'name' => 'Nium',
